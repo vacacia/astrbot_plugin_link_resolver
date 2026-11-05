@@ -8,11 +8,20 @@ Run from the AcaBot repo root:
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+for candidate in Path(__file__).resolve().parents:
+    if (candidate / "data" / "plugins").exists():
+        root_path = str(candidate)
+        if root_path not in sys.path:
+            sys.path.insert(0, root_path)
+        break
 
 from astrbot.api.message_components import Image, Plain
 from plugins.link_resolver.core.bilibili.handler import (
@@ -46,11 +55,11 @@ class DummyEvent:
     def plain_result(self, text: str):
         return text
 
-    def set_result(self, result):
-        self.result = result
-
     def is_tool_invocation(self) -> bool:
         return self._tool_invocation
+
+    def set_result(self, result):
+        self.result = result
 
 
 class TestSummaryModeConfig(unittest.TestCase):

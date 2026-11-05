@@ -7,12 +7,20 @@ Run from the AcaBot repo root:
 
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
+
+for candidate in Path(__file__).resolve().parents:
+    if (candidate / "data" / "plugins").exists():
+        root_path = str(candidate)
+        if root_path not in sys.path:
+            sys.path.insert(0, root_path)
+        break
 
 from plugins.link_resolver.core.common.card_renderer.utils import (
     find_default_font,
@@ -22,6 +30,7 @@ from plugins.link_resolver.core.common.font_manager import (
     ManagedFontPaths,
     install_managed_fonts,
 )
+from plugins.link_resolver.core.generic import GenericExtractor
 from plugins.link_resolver.main import LinkResolver
 
 
@@ -52,6 +61,8 @@ class TestFontInstall(unittest.TestCase):
 
     def test_configure_managed_fonts_disabled_skips_install(self):
         plugin = LinkResolver.__new__(LinkResolver)
+        plugin.generic_extractor = GenericExtractor()
+        plugin.generic_enabled = True
         plugin.config = {"general_settings": {"auto_install_fonts": False}}
         plugin._get_config_value = LinkResolver._get_config_value.__get__(
             plugin, LinkResolver
@@ -71,15 +82,38 @@ class TestFontInstall(unittest.TestCase):
         install_mock.assert_not_called()
         self.assertFalse(plugin.font_auto_install_enabled)
 
-    def test_configure_managed_fonts_enabled_installs(self):
+    def test_initialize_installs_managed_fonts_off_event_loop(self):
         plugin = LinkResolver.__new__(LinkResolver)
-        plugin.config = {"general_settings": {"auto_install_fonts": True}}
-        plugin._get_config_value = LinkResolver._get_config_value.__get__(
-            plugin, LinkResolver
-        )
+        plugin.generic_extractor = GenericExtractor()
+        plugin.generic_enabled = False
+        plugin.font_auto_install_enabled = True
+        plugin._refresh_config = Mock()
         expected = ManagedFontPaths(
             primary=Path("/tmp/NotoSansCJKsc-Regular.otf"),
             emoji=Path("/tmp/OpenMoji-black-glyf.ttf"),
+        )
+
+        with patch(
+            "plugins.link_resolver.main.install_managed_fonts",
+            return_value=expected,
+        ) as install_mock:
+            import asyncio
+
+            asyncio.run(LinkResolver.initialize(plugin))
+
+        install_mock.assert_called_once()
+        self.assertTrue(plugin.font_auto_install_enabled)
+        self.assertTrue(plugin.managed_primary_font_ready)
+        self.assertTrue(plugin.managed_emoji_font_ready)
+        plugin._refresh_config.assert_called_once_with()
+
+    def test_configure_managed_fonts_enabled_defers_install_to_initialize(self):
+        plugin = LinkResolver.__new__(LinkResolver)
+        plugin.generic_extractor = GenericExtractor()
+        plugin.generic_enabled = True
+        plugin.config = {"general_settings": {"auto_install_fonts": True}}
+        plugin._get_config_value = LinkResolver._get_config_value.__get__(
+            plugin, LinkResolver
         )
 
         with (
@@ -88,19 +122,18 @@ class TestFontInstall(unittest.TestCase):
             ) as set_enabled,
             patch(
                 "plugins.link_resolver.main.install_managed_fonts",
-                return_value=expected,
             ) as install_mock,
         ):
             LinkResolver._configure_managed_fonts(plugin)
 
         set_enabled.assert_called_once_with(True)
-        install_mock.assert_called_once()
+        install_mock.assert_not_called()
         self.assertTrue(plugin.font_auto_install_enabled)
-        self.assertTrue(plugin.managed_primary_font_ready)
-        self.assertTrue(plugin.managed_emoji_font_ready)
 
     def test_configure_managed_fonts_sets_custom_paths(self):
         plugin = LinkResolver.__new__(LinkResolver)
+        plugin.generic_extractor = GenericExtractor()
+        plugin.generic_enabled = True
         plugin.config = {
             "general_settings": {
                 "auto_install_fonts": False,
@@ -131,6 +164,8 @@ class TestFontInstall(unittest.TestCase):
 
     def test_refresh_config_defaults_xhs_prefer_ci_png_to_true(self):
         plugin = LinkResolver.__new__(LinkResolver)
+        plugin.generic_extractor = GenericExtractor()
+        plugin.generic_enabled = True
         plugin.config = {}
         plugin.font_auto_install_enabled = False
         plugin.custom_primary_font_path = None
@@ -176,6 +211,8 @@ class TestFontInstall(unittest.TestCase):
 
     def test_refresh_config_rebuilds_xhs_renderer_with_latest_font(self):
         plugin = LinkResolver.__new__(LinkResolver)
+        plugin.generic_extractor = GenericExtractor()
+        plugin.generic_enabled = True
         plugin.config = {}
         plugin.font_auto_install_enabled = False
         plugin.custom_primary_font_path = None
@@ -222,6 +259,56 @@ class TestFontInstall(unittest.TestCase):
 
         renderer_cls.assert_called_once_with(expected_font)
         self.assertIs(plugin.xhs_renderer, new_renderer)
+
+    def test_refresh_config_preserves_explicit_empty_reaction_emoji_list(self):
+        plugin = LinkResolver.__new__(LinkResolver)
+        plugin.generic_extractor = GenericExtractor()
+        plugin.generic_enabled = True
+        plugin.config = {
+            "general_settings": {
+                "reaction_emoji_list": [],
+            }
+        }
+        plugin.font_auto_install_enabled = False
+        plugin.custom_primary_font_path = None
+        plugin.custom_emoji_font_path = None
+        plugin.weibo_extractor = type(
+            "WeiboExtractorStub",
+            (),
+            {
+                "set_cookie": lambda self, cookie: None,
+                "has_user_cookie": lambda self: False,
+            },
+        )()
+        plugin._get_config_value = LinkResolver._get_config_value.__get__(
+            plugin, LinkResolver
+        )
+
+        with (
+            patch.object(plugin, "_configure_managed_fonts", lambda: None),
+            patch(
+                "plugins.link_resolver.main.get_user_font_paths",
+                return_value=ManagedFontPaths(primary=None, emoji=None),
+            ),
+            patch(
+                "plugins.link_resolver.main.get_managed_font_paths",
+                return_value=ManagedFontPaths(primary=None, emoji=None),
+            ),
+            patch(
+                "plugins.link_resolver.main.find_default_font",
+                return_value=None,
+            ),
+            patch(
+                "plugins.link_resolver.main.find_emoji_font",
+                return_value=None,
+            ),
+            patch(
+                "plugins.link_resolver.main.XiaohongshuCardRenderer"
+            ),
+        ):
+            LinkResolver._refresh_config(plugin)
+
+        self.assertEqual(plugin.reaction_emoji_list, [])
 
     def test_install_managed_fonts_falls_back_to_next_source(self):
         with tempfile.TemporaryDirectory() as tmpdir:

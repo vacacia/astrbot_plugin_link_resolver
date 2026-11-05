@@ -16,8 +16,8 @@ from ..common import (
 )
 from ..common.file_lifecycle import save_image_file
 from . import (
-    ANDROID_HEADERS,
-    IOS_HEADERS,
+    ANDROID_MEDIA_HEADERS,
+    IOS_MEDIA_HEADERS,
     DouyinParseError,
     DouyinResult,
     extract_douyin_links,
@@ -51,7 +51,7 @@ class DouyinMixin:
         for index, url in enumerate(candidates):
             try:
                 size_mb = await self._estimate_total_size_mb(
-                    url, None, headers=IOS_HEADERS
+                    url, None, headers=IOS_MEDIA_HEADERS
                 )
                 logger.debug(
                     "🎵 估算抖音视频大小: %s MB",
@@ -68,7 +68,7 @@ class DouyinMixin:
                     output_path,
                     cookies=None,
                     max_bytes=max_bytes,
-                    headers=IOS_HEADERS,
+                    headers=IOS_MEDIA_HEADERS,
                     retries=max(1, int(getattr(self, "retry_count", 3))),
                 )
                 logger.debug(
@@ -119,7 +119,7 @@ class DouyinMixin:
                     output_path,
                     cookies=None,
                     max_bytes=None,
-                    headers=ANDROID_HEADERS,
+                    headers=ANDROID_MEDIA_HEADERS,
                     retries=max(1, int(getattr(self, "retry_count", 3))),
                 )
                 return output_path
@@ -152,7 +152,7 @@ class DouyinMixin:
                 cover_path,
                 cookies=None,
                 max_bytes=None,
-                headers=ANDROID_HEADERS,
+                headers=ANDROID_MEDIA_HEADERS,
             )
             return cover_path
         except Exception:
@@ -368,7 +368,7 @@ class DouyinMixin:
             )
             return
 
-        logger.info(
+        logger.debug(
             "🎵 抖音解析完成%s: 视频=%s, 图片=%d, 动图=%d, 解析耗时=%.2fs",
             source_tag,
             "有" if result.video_url else "无",
@@ -397,7 +397,7 @@ class DouyinMixin:
         download_start = time.perf_counter()
 
         if image_urls or dynamic_urls:
-            logger.info(
+            logger.debug(
                 "📥 抖音下载开始%s: 图片=%d, 动图=%d",
                 source_tag,
                 len(image_urls),
@@ -418,7 +418,7 @@ class DouyinMixin:
                     media_components.append(
                         Image.fromFileSystem(str(image_path.resolve()))
                     )
-                    logger.info(
+                    logger.debug(
                         "📥 抖音图片下载成功%s [%d/%d]: size=%.1fKB, 耗时=%.2fs",
                         source_tag,
                         i + 1,
@@ -427,12 +427,6 @@ class DouyinMixin:
                         time.perf_counter() - img_start,
                     )
                 except asyncio.CancelledError:
-                    logger.info(
-                        "♻️ 抖音图片下载任务已中断%s [%d/%d]",
-                        source_tag,
-                        i + 1,
-                        len(image_urls),
-                    )
                     raise
                 except Exception as exc:
                     failed_images += 1
@@ -459,7 +453,7 @@ class DouyinMixin:
                     media_components.append(
                         Video.fromFileSystem(str(video_path.resolve()))
                     )
-                    logger.info(
+                    logger.debug(
                         "📥 抖音动图下载成功%s [%d/%d]: size=%.2fMB, 耗时=%.2fs",
                         source_tag,
                         i + 1,
@@ -468,12 +462,6 @@ class DouyinMixin:
                         time.perf_counter() - dyn_start,
                     )
                 except asyncio.CancelledError:
-                    logger.info(
-                        "♻️ 抖音动图下载任务已中断%s [%d/%d]",
-                        source_tag,
-                        i + 1,
-                        len(dynamic_urls),
-                    )
                     raise
                 except SizeLimitExceeded:
                     failed_dynamics += 1
@@ -493,7 +481,7 @@ class DouyinMixin:
                         str(exc),
                     )
         elif result.video_url:
-            logger.info("📥 抖音视频下载开始%s...", source_tag)
+            logger.debug("📥 抖音视频下载开始%s...", source_tag)
             try:
                 video_start = time.perf_counter()
                 video_path = await self._download_douyin_video(
@@ -501,14 +489,13 @@ class DouyinMixin:
                 )
                 media_paths.append(video_path)
                 media_components.append(Video.fromFileSystem(str(video_path.resolve())))
-                logger.info(
+                logger.debug(
                     "📥 抖音视频下载成功%s: size=%.2fMB, 耗时=%.2fs",
                     source_tag,
                     video_path.stat().st_size / 1024 / 1024,
                     time.perf_counter() - video_start,
                 )
             except asyncio.CancelledError:
-                logger.info("♻️ 抖音视频下载任务已中断%s", source_tag)
                 raise
             except SizeLimitExceeded:
                 logger.warning(
@@ -598,13 +585,13 @@ class DouyinMixin:
                 )
                 nodes.nodes.append(Node(uin=sender_uin, content=[merge_component]))
 
-            logger.info(
+            logger.debug(
                 "🚀 抖音合并消息准备发送%s: 节点数=%d", source_tag, len(nodes.nodes)
             )
             await event.send(MessageChain([nodes]))
         else:
             # 非合并转发（仅视频笔记可能走到这里）：只发送单独视频
-            logger.info(
+            logger.debug(
                 "🚀 抖音普通消息准备发送%s: 媒体数=%d",
                 source_tag,
                 len(media_components),

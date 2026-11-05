@@ -1,8 +1,25 @@
 # ruff: noqa: E402
 import json
+import sys
+import types
+from pathlib import Path
 
 import httpx
 import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(ROOT.parent))
+
+try:
+    import astrbot.api  # noqa: F401
+except ModuleNotFoundError:
+    astrbot = types.ModuleType("astrbot")
+    api = types.ModuleType("astrbot.api")
+    api.logger = types.SimpleNamespace()
+    astrbot.api = api
+    sys.modules["astrbot"] = astrbot
+    sys.modules["astrbot.api"] = api
 
 from plugins.link_resolver.core.douyin import DouyinExtractor
 from plugins.link_resolver.core.douyin.errors import DouyinParseError

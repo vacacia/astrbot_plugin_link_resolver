@@ -4,7 +4,9 @@ import hashlib
 import json
 import re
 import time
+import traceback
 from pathlib import Path
+from random import choice
 from urllib.parse import urlparse
 
 import httpx
@@ -15,7 +17,12 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
 from .core.bilibili import BILI_MESSAGE_PATTERN, BilibiliMixin
-from .core.common import SizeLimitExceeded, get_bili_cookies_file
+from .core.common import (
+    SizeLimitExceeded,
+    get_bili_cookies_file,
+    get_generic_cookies_file,
+    get_youtube_cookies_file,
+)
 from .core.common.card_renderer import find_default_font, find_emoji_font
 from .core.common.font_manager import (
     get_managed_font_paths,
@@ -26,6 +33,16 @@ from .core.common.font_manager import (
 )
 from .core.douyin import DOUYIN_MESSAGE_PATTERN, DouyinExtractor
 from .core.douyin.handler import DouyinMixin
+from .core.generic import GENERIC_URL_PATTERN, GenericExtractor
+from .core.generic.handler import GenericMixin
+from .core.registry import (
+    PLATFORM_BY_KEY,
+    PLATFORM_DEFAULT_LABELS,
+    PLATFORM_LABELS,
+    PLATFORMS,
+    TASK_QUALNAME_TOKENS,
+    classify_links,
+)
 from .core.twitter import TWITTER_MESSAGE_PATTERN, TwitterExtractor
 from .core.twitter.handler import TwitterMixin
 from .core.weibo import WEIBO_MESSAGE_PATTERN, WeiboExtractor
@@ -36,11 +53,15 @@ from .core.xiaohongshu import (
     XiaohongshuExtractor,
 )
 from .core.xiaohongshu.handler import XiaohongshuMixin
+from .core.youtube import YOUTUBE_MESSAGE_PATTERN, YoutubeExtractor
+from .core.youtube.handler import YoutubeMixin
 
 # endregion
 
 # region 运行时常量
 TASK_NAME_PREFIX = "link-resolver-parse"
+# JSON 卡片分发时, 平台处理完毕的标记(由 _card_* 异步生成器在最后产出, 不会转发给框架)
+CARD_HANDLED = object()
 SUMMARY_MODE_TEXT = "文字摘要"
 SUMMARY_MODE_CARD = "渲染卡片"
 # endregion
@@ -50,11 +71,18 @@ SUMMARY_MODE_CARD = "渲染卡片"
 @register(
     "link_resolver",
     "acacia",
-    "解析 & 下载 Bilibili/抖音/小红书/微博/X",
-    "1.0.12",
+    "解析 & 下载 Bilibili/抖音/小红书/微博/X/YouTube/通用站点(yt-dlp)",
+    "1.0.15",
 )
 class LinkResolverPlugin(
-    BilibiliMixin, DouyinMixin, XiaohongshuMixin, WeiboMixin, TwitterMixin, Star
+    BilibiliMixin,
+    DouyinMixin,
+    XiaohongshuMixin,
+    WeiboMixin,
+    TwitterMixin,
+    YoutubeMixin,
+    GenericMixin,
+    Star,
 ):
     def __init__(self, context: Context, config: AstrBotConfig | dict | None = None):
         super().__init__(context)
@@ -69,6 +97,8 @@ class LinkResolverPlugin(
         self.xhs_extractor = XiaohongshuExtractor()
         self.twitter_extractor = TwitterExtractor()
         self.font_auto_install_enabled = False
+        self.youtube_extractor = YoutubeExtractor()
+        self.generic_extractor = GenericExtractor()
         self.custom_primary_font_path: str | None = None
         self.custom_emoji_font_path: str | None = None
         self.user_primary_font_ready = False
@@ -76,6 +106,18 @@ class LinkResolverPlugin(
         self.managed_primary_font_ready = False
         self.managed_emoji_font_ready = False
         self.xhs_renderer: XiaohongshuCardRenderer | None = None
+        self._refresh_config()
+
+    async def initialize(self) -> None:
+        """在后台线程做耗时初始化(预加载提取器, 安装可选字体), 避免阻塞事件循环."""
+        if self.generic_enabled:
+            await asyncio.to_thread(self.generic_extractor.warm_up)
+        if not self.font_auto_install_enabled:
+            return
+
+        managed_paths = await asyncio.to_thread(install_managed_fonts)
+        self.managed_primary_font_ready = managed_paths.primary is not None
+        self.managed_emoji_font_ready = managed_paths.emoji is not None
         self._refresh_config()
 
     # region 配置
@@ -125,15 +167,13 @@ class LinkResolverPlugin(
 
         # 平台启用列表
         enable_platforms = self._get_config_value(
-            "enable_platforms", ["B站", "抖音", "小红书", "微博", "X"]
+            "enable_platforms", list(PLATFORM_DEFAULT_LABELS)
         )
         if not isinstance(enable_platforms, list):
-            enable_platforms = ["B站", "抖音", "小红书", "微博", "X"]
-        self.bili_enabled = "B站" in enable_platforms
-        self.douyin_enabled = "抖音" in enable_platforms
-        self.xhs_enabled = "小红书" in enable_platforms
-        self.weibo_enabled = "微博" in enable_platforms
-        self.twitter_enabled = "X" in enable_platforms
+            enable_platforms = list(PLATFORM_DEFAULT_LABELS)
+        # 生成 bili_enabled / douyin_enabled / ... (属性名由注册表决定)
+        for platform in PLATFORMS:
+            setattr(self, platform.enabled_attr, platform.label in enable_platforms)
 
         # B站配置
         self.quality_label = str(
@@ -167,7 +207,6 @@ class LinkResolverPlugin(
         bili_cookies_str = str(
             self._get_config_value("bili_settings.cookies", "")
         ).strip()
-        self.bili_cookie_enabled = bool(bili_cookies_str)
         if bili_cookies_str:
             try:
                 cookies_file = get_bili_cookies_file()
@@ -222,6 +261,115 @@ class LinkResolverPlugin(
             self._get_config_value("twitter_settings.merge_send", False)
         )
 
+        # 通用站点(yt-dlp 兜底)配置
+        generic_height_options = {
+            "原画 (最高画质)": 0,
+            "1080P": 1080,
+            "720P": 720,
+            "480P": 480,
+        }
+        self.generic_max_height = generic_height_options.get(
+            str(self._get_config_value("generic_settings.max_height", "720P"))
+            .strip()
+            .upper(),
+            720,
+        )
+        try:
+            self.generic_max_duration_seconds = max(
+                0,
+                int(
+                    self._get_config_value("generic_settings.max_duration_seconds", 300)
+                ),
+            )
+        except (TypeError, ValueError):
+            self.generic_max_duration_seconds = 300
+        self.generic_merge_send = bool(
+            self._get_config_value("generic_settings.merge_send", False)
+        )
+        self.generic_cookies_file = None
+        generic_cookies_text = str(
+            self._get_config_value("generic_settings.cookies", "")
+        ).strip()
+        if generic_cookies_text:
+            try:
+                cookies_file = get_generic_cookies_file()
+                cookies_file.write_text(generic_cookies_text, encoding="utf-8")
+                self.generic_cookies_file = str(cookies_file)
+            except Exception as exc:
+                logger.warning("⚠️ 写入通用站点 Cookie 文件失败: %s", str(exc))
+        _blocked_domains = self._get_config_value(
+            "generic_settings.blocked_domains", []
+        )
+        self.generic_extractor.set_blocked_domains(
+            _blocked_domains if isinstance(_blocked_domains, list) else []
+        )
+
+        # YouTube 配置
+        _youtube_height = (
+            str(self._get_config_value("youtube_settings.max_height", "1080P"))
+            .strip()
+            .upper()
+        )
+        youtube_height_options = {
+            "原画 (最高画质)": 0,
+            "8K": 4320,
+            "4K": 2160,
+            "1080P": 1080,
+            "720P": 720,
+            "480P": 480,
+            "360P": 360,
+            "240P": 240,
+            "144P": 144,
+        }
+        # 兼容早期配置中的数字分辨率值.
+        legacy_youtube_height_options = {
+            "0": 0,
+            "144": 144,
+            "240": 240,
+            "360": 360,
+            "480": 480,
+            "720": 720,
+            "1080": 1080,
+            "2160": 2160,
+            "4320": 4320,
+        }
+        self.youtube_max_height = youtube_height_options.get(
+            _youtube_height,
+            legacy_youtube_height_options.get(_youtube_height, 720),
+        )
+        self.youtube_max_duration_seconds = max(
+            0, int(self._get_config_value("youtube_settings.max_duration_seconds", 300))
+        )
+        _youtube_codec = (
+            str(self._get_config_value("youtube_settings.video_codec", "H.264"))
+            .strip()
+            .upper()
+        )
+        self.youtube_video_codec = "av1" if _youtube_codec == "AV1" else "h264"
+        self.youtube_merge_send = bool(
+            self._get_config_value("youtube_settings.merge_send", False)
+        )
+        self.youtube_cookies_file = None
+        youtube_cookies_text = str(
+            self._get_config_value("youtube_settings.cookies", "")
+        ).strip()
+        if youtube_cookies_text:
+            try:
+                cookies_file = get_youtube_cookies_file()
+                cookies_file.write_text(youtube_cookies_text, encoding="utf-8")
+                self.youtube_cookies_file = str(cookies_file)
+                logger.info("🍪 YouTube Cookie 已从配置写入文件")
+            except Exception as exc:
+                logger.warning("⚠️ 写入 YouTube Cookie 文件失败: %s", str(exc))
+        _youtube_client = str(
+            self._get_config_value("youtube_settings.player_client", "default")
+        ).strip()
+        self.youtube_player_client = (
+            _youtube_client
+            if _youtube_client in {"default", "web_embedded"}
+            else "default"
+        )
+
         # 小红书配置
         self.xhs_max_media = max(
             1, int(self._get_config_value("xhs_settings.max_media", 99))
@@ -254,8 +402,21 @@ class LinkResolverPlugin(
         self.reaction_emoji_enabled = bool(
             self._get_config_value("general_settings.reaction_emoji_enabled", True)
         )
-        self.reaction_emoji_id = self._coerce_positive_int(
-            self._get_config_value("general_settings.reaction_emoji_id", 128169), 128169
+        _raw_list = self._get_config_value(
+            "general_settings.reaction_emoji_list", [127827]
+        )
+        _emoji_list: list[int] = []
+        if isinstance(_raw_list, list):
+            for item in _raw_list[:5]:
+                coerced = self._coerce_positive_int(item, 0)
+                if coerced > 0:
+                    _emoji_list.append(coerced)
+        self.reaction_emoji_list = _emoji_list
+        _strategy = str(
+            self._get_config_value("general_settings.reaction_emoji_strategy", "随机")
+        ).strip()
+        self.reaction_emoji_strategy = (
+            _strategy if _strategy in ("随机", "顺序循环") else "随机"
         )
         self.reaction_emoji_type = "1"  # 固定值，无需配置
         self.max_video_size_mb = int(
@@ -269,6 +430,19 @@ class LinkResolverPlugin(
         ).strip()
         self.error_notify_mode = _mode if _mode in ("静默", "脱敏", "报错") else "静默"
 
+        # 群过滤配置(黑/白名单)
+        _gf_mode = str(self._get_config_value("group_filter.mode", "黑名单")).strip()
+        self.group_filter_mode = (
+            _gf_mode if _gf_mode in ("黑名单", "白名单") else "黑名单"
+        )
+        _gf_list = self._get_config_value("group_filter.group_list", [])
+        if isinstance(_gf_list, list):
+            self.group_filter_list = [
+                str(item).strip() for item in _gf_list if str(item).strip()
+            ]
+        else:
+            self.group_filter_list = []
+
         alias = self._normalize_quality_alias(self.quality_label)
         if alias == "HDR":
             self.allow_hdr = True
@@ -281,9 +455,7 @@ class LinkResolverPlugin(
         )
 
         # 构建启用平台列表
-        enabled_list = [
-            p for p in ["B站", "抖音", "小红书", "微博", "X"] if p in enable_platforms
-        ]
+        enabled_list = [p for p in PLATFORM_LABELS if p in enable_platforms]
         duration_label = (
             f"{self.bili_max_duration_seconds}s"
             if self.bili_max_duration_seconds > 0
@@ -294,49 +466,27 @@ class LinkResolverPlugin(
             if self.xhs_qq_image_size_limit_mb > 0
             else "关闭"
         )
-        xhs_auto_unmerge_label = (
-            f"{self.xhs_auto_unmerge_threshold_mb}MB"
-            if self.xhs_auto_unmerge_threshold_mb > 0
-            else "关闭"
-        )
-        max_video_size_label = (
-            f"{self.max_video_size_mb}MB"
-            if self.max_video_size_mb > 0
-            else "关闭"
-        )
         logger.info(
-            "📹 LinkResolver 配置: 平台=%s, B站(画质=%s,回退=%s,多P=%s/%d,合并=%s,摘要=%s,时长<=%s,Cookie=%s), 抖音(合并=%s,摘要=%s,最多=%d), 小红书(原图=%s,合并=%s,摘要=%s,最多=%d,自动解合<=%s,单图上限=%s,并发=%s), 微博(原图=%s,合并=%s,最多=%d,Cookie=%s), X(合并=%s,最多=%d), 通用(表情=%s,表情ID=%d,视频<=%s,合并发送者=%s,错误=%s,重试=%d), 字体(自动安装=%s,主字体=%s,Emoji=%s)",
+            "📹 LinkResolver 配置: 平台=%s, B站(画质=%s,合并=%s,摘要=%s,时长<=%s), 抖音(合并=%s,摘要=%s), 小红书(原图=%s,摘要=%s,大图转文件=%s), 微博(原图=%s,合并=%s,Cookie=%s), X(合并=%s,最多=%d), YouTube(最高=%sp,编码=%s,时长<=%ss,合并=%s), 字体(自动安装=%s,主字体=%s,Emoji=%s), 重试=%d",
             "/".join(enabled_list) if enabled_list else "无",
             self.video_quality.name,
-            "开" if self.allow_quality_fallback else "关",
-            "开" if self.enable_multi_page else "关",
-            self.multi_page_max,
             "开" if self.bili_merge_send else "关",
             "卡片" if self.bili_render_card else "文字",
             duration_label,
-            "开" if self.bili_cookie_enabled else "关",
             "开" if self.douyin_merge_send else "关",
             "卡片" if self.douyin_render_card else "文字",
-            self.douyin_max_media,
             "开" if self.xhs_download_original else "关",
-            "开" if self.xhs_merge_send else "关",
             "卡片" if self.xhs_render_card else "文字",
-            self.xhs_max_media,
-            xhs_auto_unmerge_label,
             xhs_image_limit_label,
-            "开" if self.xhs_concurrent_download else "关",
             "开" if self.weibo_download_original else "关",
             "开" if self.weibo_merge_send else "关",
-            self.weibo_max_media,
             "开" if self.weibo_cookie_enabled else "关",
             "开" if self.twitter_merge_send else "关",
             self.twitter_max_media,
-            "开" if self.reaction_emoji_enabled else "关",
-            self.reaction_emoji_id,
-            max_video_size_label,
-            "发送者" if self.merge_send_as_sender else "Bot",
-            self.error_notify_mode,
-            self.retry_count,
+            self.youtube_max_height or "不限",
+            "AV1" if self.youtube_video_codec == "av1" else "H.264",
+            self.youtube_max_duration_seconds or "不限",
+            "开" if self.youtube_merge_send else "关",
             "开" if self.font_auto_install_enabled else "关",
             "用户配置"
             if self.user_primary_font_ready
@@ -352,6 +502,12 @@ class LinkResolverPlugin(
                 if self.managed_emoji_font_ready
                 else ("系统" if self.default_emoji_font else "无")
             ),
+            self.retry_count,
+        )
+        logger.info(
+            "🚦 群过滤: 模式=%s, 数量=%d",
+            self.group_filter_mode,
+            len(self.group_filter_list),
         )
         self.xhs_renderer = XiaohongshuCardRenderer(self.default_primary_font)
 
@@ -376,11 +532,6 @@ class LinkResolverPlugin(
         if not self.font_auto_install_enabled:
             self.managed_primary_font_ready = False
             self.managed_emoji_font_ready = False
-            return
-
-        managed_paths = install_managed_fonts()
-        self.managed_primary_font_ready = managed_paths.primary is not None
-        self.managed_emoji_font_ready = managed_paths.emoji is not None
 
     # region 解析任务管理
     def _register_parse_task(
@@ -437,21 +588,7 @@ class LinkResolverPlugin(
                     qualname = getattr(task.get_coro(), "__qualname__", "")
                 except Exception:
                     qualname = ""
-                if any(
-                    token in qualname
-                    for token in (
-                        "handle_xhs",
-                        "handle_weibo",
-                        "handle_douyin",
-                        "handle_bili_video",
-                        "handle_twitter",
-                        "_process_xhs",
-                        "_process_weibo",
-                        "_process_douyin",
-                        "_process_bili_video",
-                        "_process_twitter",
-                    )
-                ):
+                if any(token in qualname for token in TASK_QUALNAME_TOKENS):
                     candidates.add(task)
 
         for task in candidates:
@@ -665,6 +802,23 @@ class LinkResolverPlugin(
 
         return False
 
+    def _is_group_allowed(self, event: AstrMessageEvent) -> bool:
+        """根据群过滤(黑/白名单)判断当前群是否允许解析。
+
+        私聊不受过滤限制,始终返回 True。
+        """
+        group_id = event.get_group_id()
+        if not group_id:
+            return True
+        gid = str(group_id)
+        if self.group_filter_mode == "白名单":
+            allowed = gid in self.group_filter_list
+        else:
+            allowed = gid not in self.group_filter_list
+        if not allowed:
+            logger.debug("🚫 群 %s 被%s拦截,跳过解析", gid, self.group_filter_mode)
+        return allowed
+
     # endregion
 
     # region 表情回应
@@ -692,6 +846,9 @@ class LinkResolverPlugin(
     ) -> None:
         if not self.reaction_emoji_enabled:
             return
+        if not self.reaction_emoji_list:
+            logger.debug("表情回应跳过%s: 列表为空", source_tag)
+            return
         if not event.get_group_id():
             logger.debug("表情回应跳过%s: 非群消息", source_tag)
             return
@@ -703,15 +860,24 @@ class LinkResolverPlugin(
         if message_id is None:
             logger.debug("表情回应跳过%s: 无法获取 message_id", source_tag)
             return
-        try:
-            await bot.set_msg_emoji_like(
-                message_id=message_id,
-                emoji_id=self.reaction_emoji_id,
-                emoji_type=self.reaction_emoji_type,
-                set=True,
-            )
-        except Exception as exc:
-            logger.warning("⚠️ 表情回应失败%s: %s", source_tag, str(exc))
+        if self.reaction_emoji_strategy == "顺序循环":
+            emoji_ids = list(self.reaction_emoji_list)
+        else:
+            emoji_ids = [choice(self.reaction_emoji_list)]
+        for emoji_id in emoji_ids:
+            try:
+                await bot.set_msg_emoji_like(
+                    message_id=message_id,
+                    emoji_id=emoji_id,
+                    emoji_type=self.reaction_emoji_type,
+                    set=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "⚠️ 表情回应失败%s: emoji_id=%s, %s", source_tag, emoji_id, str(exc)
+                )
+            if len(emoji_ids) > 1:
+                await asyncio.sleep(0.5)
 
     # endregion
 
@@ -827,6 +993,19 @@ class LinkResolverPlugin(
                 last_error = exc
                 if temp_path.exists():
                     await asyncio.to_thread(temp_path.unlink, missing_ok=True)
+                # 4xx(除 408/429)多为地址过期/签名或 Referer 不被接受, 重试同一地址无意义,
+                # 直接抛出, 让调用方切换候选地址
+                if (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and 400 <= exc.response.status_code < 500
+                    and exc.response.status_code not in (408, 429)
+                ):
+                    logger.debug(
+                        "⏭️ 下载返回 %s, 不重试同一地址: %s",
+                        exc.response.status_code,
+                        url[:120],
+                    )
+                    raise
                 if attempt < retries - 1:
                     wait_time = 2**attempt
                     logger.warning(
@@ -947,45 +1126,156 @@ class LinkResolverPlugin(
     # endregion
 
     # region 事件处理器
+    # 每个平台的 @filter.regex 处理器必须静态声明(框架限制), 但都只做三件事:
+    # 过滤 -> 登记任务 -> 交给 _guarded / _guarded_stream 执行(统一兜底).
     @filter.regex(BILI_MESSAGE_PATTERN, priority=10)
     async def handle_bili_video(self, event: AstrMessageEvent):
-        if self._has_json_component(event):
+        if self._has_json_component(event) or not self._is_group_allowed(event):
             return
         self._register_parse_task("bili", event)
-        await BilibiliMixin.handle_bili_video(self, event)
+        await self._guarded("bili", event, BilibiliMixin.handle_bili_video(self, event))
 
     @filter.regex(DOUYIN_MESSAGE_PATTERN, priority=10)
     async def handle_douyin(self, event: AstrMessageEvent):
-        if self._has_json_component(event):
+        if self._has_json_component(event) or not self._is_group_allowed(event):
             return
         self._register_parse_task("douyin", event)
-        await DouyinMixin.handle_douyin(self, event)
+        await self._guarded("douyin", event, DouyinMixin.handle_douyin(self, event))
 
     @filter.regex(XHS_MESSAGE_PATTERN, priority=10)
     async def handle_xhs(self, event: AstrMessageEvent):
-        if self._has_json_component(event):
+        if self._has_json_component(event) or not self._is_group_allowed(event):
             return
         self._register_parse_task("xhs", event)
-        async for result in XiaohongshuMixin.handle_xhs(self, event):
+        async for result in self._guarded_stream(
+            "xhs", event, XiaohongshuMixin.handle_xhs(self, event)
+        ):
             yield result
 
     @filter.regex(WEIBO_MESSAGE_PATTERN, priority=10)
     async def handle_weibo(self, event: AstrMessageEvent):
-        if self._has_json_component(event):
+        if self._has_json_component(event) or not self._is_group_allowed(event):
             return
         self._register_parse_task("weibo", event)
-        await WeiboMixin.handle_weibo(self, event)
+        await self._guarded("weibo", event, WeiboMixin.handle_weibo(self, event))
 
     @filter.regex(TWITTER_MESSAGE_PATTERN, priority=10)
     async def handle_twitter(self, event: AstrMessageEvent):
-        if self._has_json_component(event):
+        if self._has_json_component(event) or not self._is_group_allowed(event):
             return
         self._register_parse_task("twitter", event)
-        await TwitterMixin.handle_twitter(self, event)
+        await self._guarded("twitter", event, TwitterMixin.handle_twitter(self, event))
+
+    @filter.regex(YOUTUBE_MESSAGE_PATTERN, priority=10)
+    async def handle_youtube(self, event: AstrMessageEvent):
+        if self._has_json_component(event) or not self._is_group_allowed(event):
+            return
+        self._register_parse_task("youtube", event)
+        await self._guarded("youtube", event, YoutubeMixin.handle_youtube(self, event))
+
+    @filter.regex(GENERIC_URL_PATTERN, priority=10)
+    async def handle_generic(self, event: AstrMessageEvent):
+        if self._has_json_component(event) or not self._is_group_allowed(event):
+            return
+        # 正则对任意链接都会触发; 未启用或不在白名单时 GenericMixin 内部会立即返回,
+        # 所以这里放在域名预检之后再登记任务, 避免给无关消息登记解析任务.
+        if not self.generic_enabled or not self.generic_extractor.extract_links(
+            event.message_str
+        ):
+            return
+        self._register_parse_task("generic", event)
+        await self._guarded("generic", event, GenericMixin.handle_generic(self, event))
+
+    # endregion
+
+    # region 统一兜底
+    def _report_unhandled_error(
+        self, key: str, event: AstrMessageEvent, exc: Exception
+    ) -> None:
+        """记录未被平台流程处理的异常, 并按 error_notify_mode 决定是否通知群聊.
+
+        典型来源: napcat 发送大文件超时(ActionFailed retcode=1200)、
+        解析库抛出的非预期异常. 这些异常若冒到框架会表现为 Star handle error.
+        """
+        label = PLATFORM_BY_KEY[key].label if key in PLATFORM_BY_KEY else key
+        logger.error(
+            "❌ %s 处理出现未捕获异常(已兜底): %s: %s",
+            label,
+            type(exc).__name__,
+            str(exc)[:300],
+        )
+        logger.debug("🔍 %s 异常堆栈:\n%s", label, traceback.format_exc())
+        try:
+            if self.error_notify_mode == "报错":
+                event.set_result(event.plain_result(f"❌ {label} 处理失败: {exc}"))
+            elif self.error_notify_mode == "脱敏":
+                event.set_result(event.plain_result(f"❌ {label} 处理失败"))
+        except Exception as notify_exc:
+            logger.warning("⚠️ 发送失败通知时出错: %s", str(notify_exc))
+
+    async def _guarded(self, key: str, event: AstrMessageEvent, awaitable) -> None:
+        """执行平台协程, 吞掉非取消类异常(取消异常照常向上传播)."""
+        try:
+            await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._report_unhandled_error(key, event, exc)
+
+    async def _guarded_stream(
+        self, key: str, event: AstrMessageEvent, agen, error_result=None
+    ):
+        """_guarded 的异步生成器版本(用于 yield 结果的平台, 如小红书).
+
+        error_result 非 None 时, 兜底异常后会额外产出它(卡片分发用它标记"已处理").
+        """
+        try:
+            async for item in agen:
+                yield item
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._report_unhandled_error(key, event, exc)
+            if error_result is not None:
+                yield error_result
+
+    # endregion
+
+    # region JSON 卡片分发
+    # 每个 _card_* 都是异步生成器: 产出的结果转发给框架, 处理完毕后产出 CARD_HANDLED.
+    # 没产出 CARD_HANDLED 表示"链接找到但无法解析", 分发循环会继续尝试下一个平台.
+    async def _card_bili(self, event: AstrMessageEvent, links: list[str]):
+        ref = await self._resolve_video_ref_from_links(links)
+        if not ref:
+            logger.warning("⚠️ 从卡片中找到 B 站链接但无法解析: %s", links)
+            return
+        await self._process_bili_video(event, ref=ref, is_from_card=True)
+        yield CARD_HANDLED
+
+    async def _card_stream(self, process, event: AstrMessageEvent, links: list[str]):
+        async for result in process(event, links[0], is_from_card=True):
+            yield result
+        yield CARD_HANDLED
+
+    async def _card_call(self, process, event: AstrMessageEvent, links: list[str]):
+        await process(event, links[0], is_from_card=True)
+        yield CARD_HANDLED
+
+    def _card_runner(self, key: str):
+        """按平台返回卡片处理器; 新平台默认走 _card_call(调用 _process_<key>)."""
+        platform = PLATFORM_BY_KEY[key]
+        if key == "bili":
+            return self._card_bili
+        process = getattr(self, platform.process_name)
+        if key == "xhs":
+            return lambda event, links: self._card_stream(process, event, links)
+        return lambda event, links: self._card_call(process, event, links)
 
     @filter.regex(r".*")
     async def handle_json_card(self, event: AstrMessageEvent):
         if self._is_self_message(event):
+            return
+        if not self._is_group_allowed(event):
             return
 
         links: list[str] = []
@@ -1025,76 +1315,36 @@ class LinkResolverPlugin(
         if not links:
             return
         unique_links = list(dict.fromkeys(links))
-        bili_links = [
-            link for link in unique_links if re.search(BILI_MESSAGE_PATTERN, link)
-        ]
-        douyin_links = [
-            link for link in unique_links if re.search(DOUYIN_MESSAGE_PATTERN, link)
-        ]
-        xhs_links = [
-            link for link in unique_links if re.search(XHS_MESSAGE_PATTERN, link)
-        ]
-        weibo_links = [
-            link for link in unique_links if re.search(WEIBO_MESSAGE_PATTERN, link)
-        ]
-        twitter_links = [
-            link for link in unique_links if re.search(TWITTER_MESSAGE_PATTERN, link)
-        ]
+        # 通用解析关闭时不做 accepts() 预检, 避免无谓地扫描 yt-dlp 提取器
+        grouped = classify_links(
+            unique_links,
+            link_filters={"generic": self.generic_extractor.accepts}
+            if self.generic_enabled
+            else None,
+        )
 
-        if bili_links and self.bili_enabled:
-            self._register_parse_task("json-bili", event)
+        for platform in PLATFORMS:
+            platform_links = grouped.get(platform.key)
+            if not platform_links or not getattr(self, platform.enabled_attr):
+                continue
+            self._register_parse_task(f"json-{platform.key}", event)
             event.should_call_llm(True)
+            handled = False
             try:
-                ref = await self._resolve_video_ref_from_links(bili_links)
-                if ref:
-                    await self._process_bili_video(event, ref=ref, is_from_card=True)
-                    return
-                logger.warning("⚠️ 从卡片中找到 B 站链接但无法解析: %s", bili_links)
-            except asyncio.CancelledError:
-                logger.info("♻️ JSON卡片解析任务已中断")
-                return
-
-        if douyin_links and self.douyin_enabled:
-            self._register_parse_task("json-douyin", event)
-            event.should_call_llm(True)
-            try:
-                await self._process_douyin(event, douyin_links[0], is_from_card=True)
-                return
-            except asyncio.CancelledError:
-                logger.info("♻️ JSON卡片解析任务已中断")
-                return
-
-        if xhs_links and self.xhs_enabled:
-            self._register_parse_task("json-xhs", event)
-            event.should_call_llm(True)
-            try:
-                async for result in self._process_xhs(
-                    event, xhs_links[0], is_from_card=True
+                async for result in self._guarded_stream(
+                    platform.key,
+                    event,
+                    self._card_runner(platform.key)(event, platform_links),
+                    error_result=CARD_HANDLED,
                 ):
+                    if result is CARD_HANDLED:
+                        handled = True
+                        continue
                     yield result
-                return
             except asyncio.CancelledError:
                 logger.info("♻️ JSON卡片解析任务已中断")
                 return
-
-        if weibo_links and self.weibo_enabled:
-            self._register_parse_task("json-weibo", event)
-            event.should_call_llm(True)
-            try:
-                await self._process_weibo(event, weibo_links[0], is_from_card=True)
-                return
-            except asyncio.CancelledError:
-                logger.info("♻️ JSON卡片解析任务已中断")
-                return
-
-        if twitter_links and self.twitter_enabled:
-            self._register_parse_task("json-twitter", event)
-            event.should_call_llm(True)
-            try:
-                await self._process_twitter(event, twitter_links[0], is_from_card=True)
-                return
-            except asyncio.CancelledError:
-                logger.info("♻️ JSON卡片解析任务已中断")
+            if handled:
                 return
 
         logger.warning("⚠️ 从卡片中找到链接但无法解析: %s", unique_links)

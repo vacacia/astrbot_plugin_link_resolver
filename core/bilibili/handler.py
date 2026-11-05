@@ -53,9 +53,11 @@ _BILI_HEADERS = {
 BILI_VIDEO_URL_PATTERN = (
     r"(https?://)?(?:(?:www|m)\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10}|av\d+)"
 )
-BILI_SHORT_LINK_PATTERN = r"https?://(?:b23\.tv|bili2233\.cn)/[A-Za-z\d._?%&+\-=/#]+"
-BILI_BV_PATTERN = r"\bBV[0-9A-Za-z]{10}\b"
-BILI_AV_PATTERN = r"\bav\d+\b"
+BILI_SHORT_LINK_PATTERN = (
+    r"(?:https?://)?(?:b23\.tv|bili2233\.cn)/[A-Za-z\d._?%&+\-=/#]+"
+)
+BILI_BV_PATTERN = r"(?<![0-9A-Za-z_])BV[0-9A-Za-z]{10}(?![0-9A-Za-z_])"
+BILI_AV_PATTERN = r"(?<![0-9A-Za-z_])av\d+(?![0-9A-Za-z_])"
 BILI_MESSAGE_PATTERN = rf"(?s).*(?:{BILI_VIDEO_URL_PATTERN}|{BILI_SHORT_LINK_PATTERN}|{BILI_BV_PATTERN}|{BILI_AV_PATTERN})"
 
 QUALITY_ALIAS_MAP = {
@@ -161,6 +163,10 @@ class BilibiliMixin:
         if not candidates:
             fallback = "_720P"
             return fallback, getattr(VideoQuality, fallback)
+        candidates = [q for q in candidates if q.value is not None]
+        if not candidates:
+            fallback = "_720P"
+            return fallback, getattr(VideoQuality, fallback)
         best = max(candidates, key=lambda item: item.value)
         return best.name, best
 
@@ -176,10 +182,18 @@ class BilibiliMixin:
         if not candidates:
             fallback = "_720P"
             return fallback, getattr(VideoQuality, fallback)
+        candidates = [q for q in candidates if q.value is not None]
+        if not candidates:
+            fallback = "_720P"
+            return fallback, getattr(VideoQuality, fallback)
         lowest = min(candidates, key=lambda item: item.value)
         return lowest.name, lowest
 
     def _get_lower_qualities(self, current_quality: VideoQuality) -> list[VideoQuality]:
+        current_value = getattr(current_quality, "value", None)
+        if current_value is None:
+            return []
+
         candidates: list[VideoQuality] = []
         for quality in VideoQuality:
             name = quality.name.upper()
@@ -187,7 +201,7 @@ class BilibiliMixin:
                 continue
             if not self.allow_dolby and "DOLBY" in name:
                 continue
-            if quality.value < current_quality.value:
+            if quality.value is not None and quality.value < current_value:
                 candidates.append(quality)
         return sorted(candidates, key=lambda q: q.value, reverse=True)
 
@@ -258,12 +272,13 @@ class BilibiliMixin:
     def extract_links_from_text(self, text: str, include_ids: bool = True) -> list[str]:
         links: list[str] = []
         url_patterns = [
-            r"https?://(?:www\.)?bilibili\.com/video/[^\s\'\"<>]+",
-            r"https?://m\.bilibili\.com/video/[^\s\'\"<>]+",
-            r"https?://(?:b23\.tv|bili2233\.cn)/[^\s\'\"<>]+",
+            r"(?:https?://)?(?:www\.)?bilibili\.com/video/[^\s\'\"<>]+",
+            r"(?:https?://)?m\.bilibili\.com/video/[^\s\'\"<>]+",
+            r"(?:https?://)?(?:b23\.tv|bili2233\.cn)/[^\s\'\"<>]+",
         ]
         for pattern in url_patterns:
-            links.extend(re.findall(pattern, text, re.IGNORECASE))
+            for url in re.findall(pattern, text, re.IGNORECASE):
+                links.append(url if "://" in url else f"https://{url}")
         if include_ids:
             links.extend(re.findall(BILI_BV_PATTERN, text))
             links.extend(re.findall(BILI_AV_PATTERN, text, re.IGNORECASE))
@@ -504,7 +519,7 @@ class BilibiliMixin:
     # region B站视频处理
     @staticmethod
     def _normalize_bili_codecs_for_detector(download_url_data: dict) -> None:
-        """兼容 bilibili-api-python 17.4.1 无法识别 hvc1 导致 video_codecs=None。"""
+        """兼容 bilibili-api-python 17.4.1 无法识别 hvc1/hev1 的情况."""
         try:
             data = download_url_data.get("video_info") or download_url_data
             dash = data.get("dash") if isinstance(data, dict) else None
@@ -520,7 +535,7 @@ class BilibiliMixin:
                 if not isinstance(codecs, str):
                     continue
                 normalized = codecs.lower()
-                if normalized.startswith(("hvc1", "hev1")) and "hev" not in normalized:
+                if normalized.startswith(("hvc1", "hev1")):
                     item["codecs"] = f"hev {codecs}"
                     fixed += 1
 
