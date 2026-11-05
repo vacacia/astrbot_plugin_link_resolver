@@ -99,6 +99,11 @@ class TestYoutubeExtractor(unittest.TestCase):
             },
         )
 
+    def test_base_options_keep_download_progress_out_of_logs(self):
+        options = YoutubeExtractor()._base_options(None)
+        self.assertTrue(options["quiet"])
+        self.assertTrue(options["noprogress"])
+
     def test_netscape_cookie_file_is_forwarded_to_yt_dlp(self):
         with tempfile.TemporaryDirectory() as directory:
             cookie_file = Path(directory) / "cookies.txt"

@@ -125,6 +125,8 @@ class YoutubeExtractor:
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            # quiet 不会关掉下载进度条, 进度条会直接写到 AcaBot 的 journal 里
+            "noprogress": True,
             "socket_timeout": self.timeout,
         }
         if cookie_file:

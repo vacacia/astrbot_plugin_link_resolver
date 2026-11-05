@@ -69,7 +69,7 @@ AcaBot runtime plugin，用来监听群内的 **B站 / 抖音 / 小红书 / 微�
 
 - 上游新增的配置项要补进 `plugin.yaml` 的 `default_config` 和 `config_schema`, `tests/test_plugin_manifest.py` 会检查遗漏
 - 上游测试里的导入路径改成 `plugins.link_resolver`
-- AcaBot 专有的差异只保留这几处: 插件名 `link_resolver`, 媒体下载超时, 小红书大图集先询问
+- AcaBot 专有的差异只保留这几处: 插件名 `link_resolver`, 媒体下载超时, 小红书大图集先询问, 关掉 yt-dlp 下载进度条(journal 里不要出现进度输出)
 
 ## 说明
 
