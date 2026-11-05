@@ -317,3 +317,140 @@ async def test_runtime_tool_reports_failure_when_handler_generates_no_output(tmp
     assert result.raw["error"] == "no output generated"
     assert "没有生成可发送内容" in result.llm_content
     assert result.user_actions == []
+
+
+def _message_ctx(text: str, run_id: str = "run-msg") -> SimpleNamespace:
+    """构造一条群文本消息的 hook 上下文."""
+
+    return SimpleNamespace(
+        run=SimpleNamespace(run_id=run_id),
+        event=StandardEvent(
+            event_id=f"evt-{run_id}",
+            event_type="message",
+            platform="qq",
+            timestamp=1,
+            source=EventSource(platform="qq", message_type="group", user_id="42", group_id="777"),
+            segments=[],
+            platform_message_id="123",
+            sender_nickname="tester",
+            sender_role=None,
+            raw_event={"message_id": 123, "message": [{"type": "text", "data": {"text": text}}]},
+        ),
+        actions=[],
+        metadata={},
+        agent=SimpleNamespace(skills=["a"]),
+        computer_policy_decision=ComputerPolicyDecision(),
+    )
+
+
+async def _setup_plugin(tmp_path, plugin_config: dict) -> Plugin:
+    plugin = Plugin()
+    runtime = RuntimePluginContext(
+        plugin_id="link_resolver",
+        plugin_config=plugin_config,
+        data_dir=tmp_path,
+        gateway=FakeGateway(),
+        tool_broker=MagicMock(),
+    )
+    await plugin.setup(runtime)
+    return plugin
+
+
+def _on_event_hook(plugin: Plugin):
+    return next(hook for point, hook in plugin.hooks() if point.value == "on_event")
+
+
+@pytest.mark.asyncio
+async def test_setup_runs_resolver_initialize(tmp_path, monkeypatch) -> None:
+    from plugins.link_resolver.main import LinkResolver
+
+    calls: list[object] = []
+
+    async def fake_initialize(self) -> None:
+        calls.append(self)
+
+    monkeypatch.setattr(LinkResolver, "initialize", fake_initialize)
+    plugin = await _setup_plugin(tmp_path, {})
+
+    assert calls == [plugin._resolver]
+
+
+@pytest.mark.asyncio
+async def test_hook_routes_youtube_link(tmp_path) -> None:
+    plugin = await _setup_plugin(tmp_path, {"enable_platforms": ["YouTube"]})
+
+    async def fake_handler(event):
+        event.set_result(event.plain_result("handled youtube"))
+
+    plugin._resolver.handle_youtube = fake_handler
+    ctx = _message_ctx("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    result = await _on_event_hook(plugin).handle(ctx)
+
+    assert result.action == "skip_agent"
+    assert ctx.actions[0].action.payload["text"] == "handled youtube"
+
+
+@pytest.mark.asyncio
+async def test_generic_disabled_lets_plain_links_reach_agent(tmp_path) -> None:
+    plugin = await _setup_plugin(tmp_path, {})
+    ctx = _message_ctx("看看这个 https://vm.tiktok.com/ZMabc/")
+
+    result = await _on_event_hook(plugin).handle(ctx)
+
+    assert result.action != "skip_agent"
+    assert ctx.actions == []
+    assert ctx.agent.skills == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_generic_enabled_only_takes_links_yt_dlp_knows(tmp_path) -> None:
+    plugin = await _setup_plugin(tmp_path, {"enable_platforms": ["通用站点"]})
+    called: list[str] = []
+
+    async def fake_handler(event):
+        called.append(event.message_str)
+        event.set_result(event.plain_result("handled generic"))
+
+    plugin._resolver.handle_generic = fake_handler
+
+    news_ctx = _message_ctx("新闻 https://example.com/news/article", run_id="run-news")
+    news_result = await _on_event_hook(plugin).handle(news_ctx)
+    assert news_result.action != "skip_agent"
+    assert called == []
+
+    video_ctx = _message_ctx("视频 https://vm.tiktok.com/ZMabc/", run_id="run-video")
+    video_result = await _on_event_hook(plugin).handle(video_ctx)
+    assert video_result.action == "skip_agent"
+    assert called == ["视频 https://vm.tiktok.com/ZMabc/"]
+
+
+@pytest.mark.asyncio
+async def test_runtime_tool_supports_youtube_and_auto_skips_generic(tmp_path) -> None:
+    plugin = await _setup_plugin(tmp_path, {"enable_platforms": ["B站"]})
+    seen: dict[str, bool] = {}
+
+    async def fake_handler(event):
+        seen["youtube"] = plugin._resolver.youtube_enabled
+        seen["generic"] = plugin._resolver.generic_enabled
+        event.set_result(event.plain_result("handled youtube tool"))
+
+    plugin._resolver.handle_youtube = fake_handler
+    registration = plugin.runtime_tools()[0]
+    platforms = registration.spec.parameters["properties"]["platform"]["enum"]
+    assert "youtube" in platforms
+    assert "generic" in platforms
+    ctx = SimpleNamespace(
+        run_id="run-tool-youtube",
+        target=EventSource(platform="qq", message_type="group", user_id="42", group_id="777"),
+        metadata={"event_id": "evt-tool-youtube", "event_timestamp": 1},
+    )
+
+    result = await registration.handler(
+        {"text": "https://youtu.be/dQw4w9WgXcQ", "platform": "auto"},
+        ctx,
+    )
+
+    assert result.raw["handled"] is True
+    assert seen == {"youtube": True, "generic": False}
+    assert plugin._resolver.youtube_enabled is False

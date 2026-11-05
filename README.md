@@ -1,6 +1,6 @@
 # Link Resolver
 
-AcaBot runtime plugin，用来监听群内的 **B站 / 抖音 / 小红书 / 微博** 链接，并自动解析、下载、发送视频或图集内容。
+AcaBot runtime plugin，用来监听群内的 **B站 / 抖音 / 小红书 / 微博 / X / YouTube** 链接，并自动解析、下载、发送视频或图集内容。也可以开启「通用站点」，用 yt-dlp 解析其他视频站。
 
 ## 当前形态
 
@@ -19,6 +19,11 @@ AcaBot runtime plugin，用来监听群内的 **B站 / 抖音 / 小红书 / 微�
 - 抖音
 - 小红书
 - 微博
+- X
+- YouTube (yt-dlp)
+- 通用站点 (yt-dlp 认识的其他视频站, 默认关闭)
+
+平台列表由 `core/registry.py` 统一登记, AcaBot 的消息 hook 和 `link_resolver` 工具都按它识别链接。
 
 ## 配置来源
 
@@ -34,7 +39,11 @@ AcaBot runtime plugin，用来监听群内的 **B站 / 抖音 / 小红书 / 微�
 - `douyin_settings.*`
 - `xhs_settings.*`
 - `weibo_settings.*`
+- `twitter_settings.*`
+- `youtube_settings.*`
+- `generic_settings.*`
 - `general_settings.*`
+- `group_filter.*`
 
 插件数据目录位于：
 
@@ -53,6 +62,14 @@ AcaBot runtime plugin，用来监听群内的 **B站 / 抖音 / 小红书 / 微�
 ```bash
 .venv/bin/python -m pytest extensions/plugins/link_resolver/tests -q
 ```
+
+## 跟上游同步
+
+这个目录是 `astrbot_plugin_link_resolver` 仓库的 `acabot` 分支, 同步上游时直接合并 `main`。合并后要检查:
+
+- 上游新增的配置项要补进 `plugin.yaml` 的 `default_config` 和 `config_schema`, `tests/test_plugin_manifest.py` 会检查遗漏
+- 上游测试里的导入路径改成 `plugins.link_resolver`
+- AcaBot 专有的差异只保留这几处: 插件名 `link_resolver`, 媒体下载超时, 小红书大图集先询问
 
 ## 说明
 

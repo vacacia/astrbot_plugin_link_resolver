@@ -1,8 +1,9 @@
 plugin:
   plugin_id: link_resolver
   display_name: Link Resolver
+  description: "解析并发送 B站/抖音/小红书/微博/X/YouTube 链接, 可选用 yt-dlp 解析其他视频站"
   entrypoint: plugins.link_resolver:Plugin
-  version: "1.0.12"
+  version: "1.0.15"
   tools:
     - link_resolver
   default_config:
@@ -12,6 +13,7 @@ plugin:
       - 小红书
       - 微博
       - X
+      - YouTube
     bili_settings:
       video_quality: "1080P高帧率"
       video_codecs: "AVC"
@@ -36,6 +38,19 @@ plugin:
     twitter_settings:
       max_media: 99
       merge_send: false
+    youtube_settings:
+      max_height: "1080P"
+      max_duration_seconds: 300
+      video_codec: "H.264"
+      merge_send: false
+      cookies: ""
+      player_client: "default"
+    generic_settings:
+      max_height: "720P"
+      max_duration_seconds: 300
+      merge_send: false
+      cookies: ""
+      blocked_domains: []
     xhs_settings:
       max_media: 99
       merge_send: false
@@ -48,13 +63,18 @@ plugin:
     general_settings:
       retry_count: 3
       reaction_emoji_enabled: true
-      reaction_emoji_id: 128169
+      reaction_emoji_list:
+        - 127827
+      reaction_emoji_strategy: "随机"
       auto_install_fonts: false
       custom_font_path: ""
       custom_emoji_font_path: ""
       max_video_size_mb: 200
       merge_send_as_sender: false
       error_notify_mode: "静默"
+    group_filter:
+      mode: "黑名单"
+      group_list: []
 
   config_schema:
     type: object
@@ -62,9 +82,17 @@ plugin:
       enable_platforms:
         type: array
         title: "启用的平台"
-        description: "勾选要启用解析的平台"
+        description: "勾选要自动解析的平台。「通用站点」会尝试下载 yt-dlp 认识的任意视频站链接(TikTok/Instagram 等), 默认不开"
         items:
           type: string
+          enum:
+            - "B站"
+            - "抖音"
+            - "小红书"
+            - "微博"
+            - "X"
+            - "YouTube"
+            - "通用站点"
       bili_settings:
         type: object
         title: "B站设置"
@@ -74,12 +102,13 @@ plugin:
             title: "视频下载画质"
             description: "选择下载视频的画质"
             enum:
+              - "原画 (最高画质)"
+              - "8K"
               - "4K"
               - "1080P高帧率"
               - "1080P"
               - "720P"
-              - "480P"
-              - "360P"
+              - "最低"
           video_codecs:
             type: string
             title: "视频编码格式"
@@ -125,6 +154,7 @@ plugin:
             description: "视频时长超过该值时直接提示并忽略后续解析，设为 0 表示不限制"
           cookies:
             type: string
+            format: textarea
             title: "Cookies"
             description: "B站 Cookies"
       douyin_settings:
@@ -154,16 +184,18 @@ plugin:
           merge_send:
             type: boolean
             title: "合并发送"
+            description: "图文微博始终合并发送; 视频微博关闭时只发送单独视频"
           download_original:
             type: boolean
             title: "下载原图"
             description: "优先下载原始分辨率图片"
           cookies:
             type: string
+            format: textarea
             title: "Cookies"
       twitter_settings:
         type: object
-        title: "Twitter 设置"
+        title: "X 设置"
         properties:
           max_media:
             type: integer
@@ -171,6 +203,83 @@ plugin:
           merge_send:
             type: boolean
             title: "合并发送"
+      youtube_settings:
+        type: object
+        title: "YouTube 设置"
+        properties:
+          max_height:
+            type: string
+            title: "最高下载分辨率"
+            description: "下载高度上限, 优先最高可用画质, 不重新编码; 原画不设上限, 仍受大小限制"
+            enum:
+              - "原画 (最高画质)"
+              - "8K"
+              - "4K"
+              - "1080P"
+              - "720P"
+              - "480P"
+              - "360P"
+              - "240P"
+              - "144P"
+          max_duration_seconds:
+            type: integer
+            title: "最大视频时长(秒)"
+            description: "超过此时长不下载, 0 表示不限制"
+          video_codec:
+            type: string
+            title: "优先视频编码"
+            description: "H.264 兼容性更好, AV1 通常更小; 没有匹配的 MP4 流时自动回退"
+            enum:
+              - "H.264"
+              - "AV1"
+          merge_send:
+            type: boolean
+            title: "合并发送"
+            description: "合并发送标题、作者和视频; 关闭则只发视频"
+          cookies:
+            type: string
+            format: textarea
+            title: "Cookies"
+            description: "可选, 粘贴完整的 Netscape cookies.txt, 不要粘贴 k=v; 形式的请求头"
+          player_client:
+            type: string
+            title: "请求客户端"
+            description: "默认自动选择; 403 时回退 web_embedded(仅限可嵌入的视频)"
+            enum:
+              - "default"
+              - "web_embedded"
+      generic_settings:
+        type: object
+        title: "通用站点设置(yt-dlp)"
+        properties:
+          max_height:
+            type: string
+            title: "最高下载分辨率"
+            description: "原画不设上限, 仍受大小限制"
+            enum:
+              - "原画 (最高画质)"
+              - "1080P"
+              - "720P"
+              - "480P"
+          max_duration_seconds:
+            type: integer
+            title: "最大视频时长(秒)"
+            description: "超过此时长不下载, 0 表示不限制"
+          merge_send:
+            type: boolean
+            title: "合并发送"
+            description: "合并发送标题、作者和视频; 关闭则只发视频"
+          cookies:
+            type: string
+            format: textarea
+            title: "Cookies"
+            description: "可选, 粘贴完整的 Netscape cookies.txt, 可以包含多个站点, yt-dlp 只发送域名匹配的部分"
+          blocked_domains:
+            type: array
+            title: "排除的域名"
+            description: "这些域名及其子域名不走通用解析; 已有专用解析器的平台始终排除"
+            items:
+              type: string
       xhs_settings:
         type: object
         title: "小红书设置"
@@ -201,7 +310,8 @@ plugin:
             description: "同时下载多个媒体文件"
           auto_unmerge_threshold_mb:
             type: integer
-            title: "自动拆分阈值(MB)"
+            title: "大图集询问阈值(MB)"
+            description: "图片总大小超过该值时, 自动解析先询问是否展开; 工具解析会直接逐张发送。0 表示关闭"
           qq_image_size_limit_mb:
             type: integer
             title: "QQ 图片大小限制(MB)"
@@ -214,10 +324,20 @@ plugin:
             title: "重试次数"
           reaction_emoji_enabled:
             type: boolean
-            title: "表情反应"
-          reaction_emoji_id:
-            type: integer
-            title: "表情 ID"
+            title: "表情回应"
+          reaction_emoji_list:
+            type: array
+            title: "回应表情 ID 列表"
+            description: "QQ emoji_id, 最多 5 个, 空列表表示不回应。常用: 棒棒糖=147 OK=124 赞=76 爱心=66"
+            items:
+              type: integer
+          reaction_emoji_strategy:
+            type: string
+            title: "回应策略"
+            description: "随机: 每次从列表抽 1 个; 顺序循环: 按列表依次全部回应"
+            enum:
+              - "随机"
+              - "顺序循环"
           auto_install_fonts:
             type: boolean
             title: "自动安装字体"
@@ -238,8 +358,25 @@ plugin:
           error_notify_mode:
             type: string
             title: "错误通知模式"
-            description: "解析失败时的通知方式"
+            description: "静默: 只记日志; 脱敏: 发送不含细节的失败提示; 报错: 发送完整错误信息"
             enum:
               - "静默"
-              - "简单通知"
-              - "详细通知"
+              - "脱敏"
+              - "报错"
+      group_filter:
+        type: object
+        title: "群过滤"
+        description: "默认黑名单且列表为空, 即所有群都放行; 私聊不受影响"
+        properties:
+          mode:
+            type: string
+            title: "过滤模式"
+            description: "黑名单: 列表内的群不解析; 白名单: 只解析列表内的群"
+            enum:
+              - "黑名单"
+              - "白名单"
+          group_list:
+            type: array
+            title: "群号列表"
+            items:
+              type: string

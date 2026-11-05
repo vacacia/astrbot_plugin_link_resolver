@@ -67,7 +67,7 @@ class CompatBot:
     ) -> dict[str, Any] | None:
         self._ctx.actions.append(
             PlannedAction(
-                action_id=f"action:{self._ctx.run.run_id}:link_resolver:reaction:{message_id}",
+                action_id=f"action:{self._ctx.run.run_id}:link_resolver:reaction:{message_id}:{emoji_id}",
                 action=Action(
                     action_type=ActionType.REACTION,
                     target=outbound_target_from_inbound_event_source(self._ctx.event.source),

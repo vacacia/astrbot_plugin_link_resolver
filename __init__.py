@@ -79,6 +79,7 @@ class Plugin(RuntimePlugin):
     def __init__(self) -> None:
         self._runtime: RuntimePluginContext | None = None
         self._legacy_module: Any | None = None
+        self._registry: Any | None = None
         self._resolver: Any | None = None
         self._on_event_hook = LinkResolverOnEventHook(self)
         self._dispatch_lock = asyncio.Lock()
@@ -93,9 +94,15 @@ class Plugin(RuntimePlugin):
         ensure_optional_dependency_stubs()
         install_astrbot_compat()
         self._legacy_module = importlib.import_module("plugins.link_resolver.main")
+        self._registry = importlib.import_module("plugins.link_resolver.core.registry")
         resolver_cls = getattr(self._legacy_module, "LinkResolver")
         compat_context = CompatContext(runtime.plugin_config)
         self._resolver = resolver_cls(compat_context, runtime.plugin_config)
+        # 字体安装和通用站点提取器预加载放在 initialize 里, 失败只影响卡片字体和首次解析速度
+        try:
+            await self._resolver.initialize()
+        except Exception:
+            logger.exception("link_resolver initialize failed")
 
     def hooks(self) -> list[tuple[RuntimeHookPoint, RuntimeHook]]:
         if self._resolver is None:
@@ -110,7 +117,8 @@ class Plugin(RuntimePlugin):
                 spec=ToolSpec(
                     name="link_resolver",
                     description=(
-                        "主动解析并发送 B站、抖音、小红书、微博、X 链接。"
+                        "主动解析并发送 B站、抖音、小红书、微博、X、YouTube 链接, "
+                        "也可以用 platform=generic 尝试下载其他视频站(yt-dlp 认识的站点)。"
                         "遇到这些平台的链接时优先使用本工具，不要用 web_fetch、浏览器或 shell 自己抓取页面。"
                         "当普通消息自动解析受到平台启用项、媒体数量、合并发送、摘要样式、B站时长等设置限制时，"
                         "使用这个工具并在参数里临时指定需要的解析配置。"
@@ -136,9 +144,14 @@ class Plugin(RuntimePlugin):
                                     "weibo",
                                     "x",
                                     "twitter",
+                                    "youtube",
+                                    "generic",
                                 ],
                                 "default": "auto",
-                                "description": "指定平台；auto 会临时启用全部支持的平台并按链接匹配。",
+                                "description": (
+                                    "指定平台；auto 会临时启用除通用站点外的全部平台并按链接匹配。"
+                                    "通用站点(generic)只在明确要下载其他视频站时指定。"
+                                ),
                             },
                             "max_media": {
                                 "type": "integer",
@@ -162,7 +175,7 @@ class Plugin(RuntimePlugin):
                             "max_duration_seconds": {
                                 "type": "integer",
                                 "minimum": 0,
-                                "description": "临时覆盖 B站最大视频时长；0 表示不限制。",
+                                "description": "临时覆盖 B站、YouTube、通用站点的最大视频时长；0 表示不限制。",
                             },
                             "allow_quality_fallback": {
                                 "type": "boolean",
@@ -202,36 +215,25 @@ class Plugin(RuntimePlugin):
             )
         ]
 
-    def _candidate_patterns(self) -> list[tuple[bool, str, str]]:
-        assert self._legacy_module is not None
+    def _matched_handlers(self, text: str) -> list[str]:
+        """按平台注册表顺序, 返回这段文字命中的已启用平台的处理方法名.
+
+        通用站点的正则能匹配任何链接, 所以还要让通用提取器确认确实有 yt-dlp 认识的链接,
+        否则普通带链接的消息会被拦下, agent 就不回复了.
+        """
+
+        assert self._registry is not None
         assert self._resolver is not None
-        return [
-            (
-                bool(getattr(self._resolver, "bili_enabled", True)),
-                str(getattr(self._legacy_module, "BILI_MESSAGE_PATTERN", "")),
-                "handle_bili_video",
-            ),
-            (
-                bool(getattr(self._resolver, "douyin_enabled", True)),
-                str(getattr(self._legacy_module, "DOUYIN_MESSAGE_PATTERN", "")),
-                "handle_douyin",
-            ),
-            (
-                bool(getattr(self._resolver, "xhs_enabled", True)),
-                str(getattr(self._legacy_module, "XHS_MESSAGE_PATTERN", "")),
-                "handle_xhs",
-            ),
-            (
-                bool(getattr(self._resolver, "weibo_enabled", True)),
-                str(getattr(self._legacy_module, "WEIBO_MESSAGE_PATTERN", "")),
-                "handle_weibo",
-            ),
-            (
-                bool(getattr(self._resolver, "twitter_enabled", True)),
-                str(getattr(self._legacy_module, "TWITTER_MESSAGE_PATTERN", "")),
-                "handle_twitter",
-            ),
-        ]
+        handlers: list[str] = []
+        for platform in self._registry.PLATFORMS:
+            if not getattr(self._resolver, platform.enabled_attr, False):
+                continue
+            if not re.search(platform.pattern, text):
+                continue
+            if platform.key == "generic" and not self._resolver.generic_extractor.extract_links(text):
+                continue
+            handlers.append(platform.handle_name)
+        return handlers
 
     def _event_might_match(self, event: CompatEvent) -> bool:
         if event.is_self_message():
@@ -241,10 +243,7 @@ class Plugin(RuntimePlugin):
         text = event.plain_text()
         if not text:
             return False
-        for enabled, pattern, _method_name in self._candidate_patterns():
-            if enabled and pattern and re.search(pattern, text):
-                return True
-        return False
+        return bool(self._matched_handlers(text))
 
     async def _dispatch_event(self, event: CompatEvent) -> bool:
         async with self._dispatch_lock:
@@ -267,9 +266,7 @@ class Plugin(RuntimePlugin):
         if not text:
             return event.has_output()
 
-        for enabled, pattern, method_name in self._candidate_patterns():
-            if not enabled or not pattern or not re.search(pattern, text):
-                continue
+        for method_name in self._matched_handlers(text):
             handled = await _consume_handler(getattr(self._resolver, method_name)(event), event)
             if handled or event.has_output():
                 return True
@@ -437,6 +434,8 @@ class Plugin(RuntimePlugin):
                 "xhs_settings",
                 "weibo_settings",
                 "twitter_settings",
+                "youtube_settings",
+                "generic_settings",
             ):
                 base.setdefault(key, {})["merge_send"] = merge_send
 
@@ -451,7 +450,8 @@ class Plugin(RuntimePlugin):
             base.setdefault("bili_settings", {})["allow_quality_fallback"] = bool(arguments["allow_quality_fallback"])
         max_duration = self._optional_int(arguments.get("max_duration_seconds"), minimum=0)
         if max_duration is not None:
-            base.setdefault("bili_settings", {})["max_duration_seconds"] = max_duration
+            for key in ("bili_settings", "youtube_settings", "generic_settings"):
+                base.setdefault(key, {})["max_duration_seconds"] = max_duration
         if "enable_multi_page" in arguments:
             base.setdefault("bili_settings", {})["enable_multi_page"] = bool(arguments["enable_multi_page"])
         multi_page_max = self._optional_int(arguments.get("multi_page_max"), minimum=1, maximum=20)
@@ -459,20 +459,20 @@ class Plugin(RuntimePlugin):
             base.setdefault("bili_settings", {})["multi_page_max"] = multi_page_max
         return base
 
-    @staticmethod
-    def _platform_names(value: Any) -> list[str]:
+    def _platform_names(self, value: Any) -> list[str]:
+        """把工具参数里的平台名换成配置里 enable_platforms 用的名字.
+
+        auto 只启用默认开启的平台, 不含通用站点: 通用站点会尝试下载任意 yt-dlp 认识的链接,
+        只有明确指定 generic 时才启用.
+        """
+
+        assert self._registry is not None
         raw = str(value or "auto").strip().lower()
-        mapping = {
-            "bili": ["B站"],
-            "bilibili": ["B站"],
-            "douyin": ["抖音"],
-            "xhs": ["小红书"],
-            "xiaohongshu": ["小红书"],
-            "weibo": ["微博"],
-            "x": ["X"],
-            "twitter": ["X"],
-        }
-        return mapping.get(raw, ["B站", "抖音", "小红书", "微博", "X"])
+        aliases = {"bilibili": "bili", "xiaohongshu": "xhs", "x": "twitter"}
+        platform = self._registry.PLATFORM_BY_KEY.get(aliases.get(raw, raw))
+        if platform is not None:
+            return [platform.label]
+        return list(self._registry.PLATFORM_DEFAULT_LABELS)
 
     @staticmethod
     def _normalize_summary_mode(value: Any) -> str | None:

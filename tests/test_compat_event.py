@@ -89,3 +89,16 @@ async def test_media_chain_creates_outbound_message_action(base_ctx: SimpleNames
             "metadata": {"c": 2},
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_reaction_actions_have_unique_ids_per_emoji(base_ctx: SimpleNamespace) -> None:
+    sink = DeliverySink(ctx=base_ctx, gateway=FakeGateway())
+    event = CompatEvent(ctx=base_ctx, sink=sink)
+
+    await event.bot.set_msg_emoji_like(message_id=123, emoji_id=76)
+    await event.bot.set_msg_emoji_like(message_id=123, emoji_id=124)
+
+    action_ids = [plan.action_id for plan in base_ctx.actions]
+    assert len(action_ids) == 2
+    assert len(set(action_ids)) == 2
