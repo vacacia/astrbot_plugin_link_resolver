@@ -49,8 +49,6 @@ class LinkResolverOnEventHook(RuntimeHook):
         event = CompatEvent(ctx=ctx, sink=sink)
         if not self._plugin._event_might_match(event):
             return RuntimeHookResult()
-        if getattr(ctx, "computer_policy_decision", None) is not None:
-            ctx.computer_policy_decision.visible_skills = []
         if getattr(ctx, "agent", None) is not None and hasattr(ctx.agent, "skills"):
             ctx.agent.skills = []
         run_id = getattr(getattr(ctx, "run", None), "run_id", "")

@@ -52,7 +52,7 @@ async def test_setup_builds_legacy_resolver(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_on_event_hook_trims_visible_skills_before_workspace_build(tmp_path) -> None:
+async def test_on_event_hook_clears_agent_skills_before_workspace_build(tmp_path) -> None:
     plugin = Plugin()
     runtime = RuntimePluginContext(
         plugin_id="link_resolver",
@@ -85,14 +85,13 @@ async def test_on_event_hook_trims_visible_skills_before_workspace_build(tmp_pat
         actions=[],
         metadata={},
         agent=SimpleNamespace(skills=["a", "b", "c"]),
-        computer_policy_decision=ComputerPolicyDecision(visible_skills=["a", "b", "c"]),
+        computer_policy_decision=ComputerPolicyDecision(),
     )
 
     on_event_hook = next(hook for point, hook in plugin.hooks() if point.value == "on_event")
     result = await on_event_hook.handle(ctx)
 
     assert result.action == "skip_agent"
-    assert ctx.computer_policy_decision.visible_skills == []
     assert ctx.agent.skills == []
 
 
@@ -176,13 +175,12 @@ async def test_hook_routes_weibo_text_and_skips_agent(tmp_path) -> None:
         actions=[],
         metadata={},
         agent=SimpleNamespace(skills=["a", "b"]),
-        computer_policy_decision=ComputerPolicyDecision(visible_skills=["a", "b"]),
+        computer_policy_decision=ComputerPolicyDecision(),
     )
 
     on_event_hook = next(hook for point, hook in plugin.hooks() if point.value == "on_event")
     result = await on_event_hook.handle(ctx)
 
-    assert ctx.computer_policy_decision.visible_skills == []
     assert ctx.agent.skills == []
     assert result.action == "skip_agent"
     assert len(ctx.actions) == 1
