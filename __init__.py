@@ -1,23 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import importlib
 import logging
 import re
 from types import SimpleNamespace
-from typing import Any, Awaitable
+from typing import Any
 
 from acabot.agent import ToolSpec
 from acabot.runtime.tool_broker import ToolExecutionContext, ToolResult
+from acabot.runtime.plugin_inbound import InboundContext, InboundMiddleware, InboundNext
 from acabot.runtime.plugin_protocol import (
     RuntimeHook,
     RuntimeHookPoint,
-    RuntimeHookResult,
     RuntimePlugin,
     RuntimePluginContext,
     RuntimeToolRegistration,
 )
+from acabot.runtime.system_notify import is_system_notify_event
 from acabot.types import EventSource, MsgSegment, StandardEvent
 
 from .compat import (
@@ -32,45 +34,50 @@ from .compat.astrbot.api.star import Context as CompatContext
 logger = logging.getLogger("acabot.plugins.link_resolver")
 
 
-class LinkResolverOnEventHook(RuntimeHook):
-    name = "link_resolver_on_event"
-    priority = 20
+class _AsyncRWLock:
+    """轻量协程读写锁: 多条普通链接并发解析, 工具临时改配置时写独占."""
 
-    def __init__(self, plugin: "Plugin") -> None:
-        self._plugin = plugin
+    def __init__(self) -> None:
+        self._cond = asyncio.Condition()
+        self._readers = 0
+        self._writer_active = False
+        self._writers_waiting = 0
 
-    async def handle(self, ctx: Any) -> RuntimeHookResult:
-        if not self._plugin._resolver or not self._plugin._legacy_module:
-            return RuntimeHookResult()
-        if getattr(ctx.event, "event_type", "") != "message":
-            return RuntimeHookResult()
-
-        sink = DeliverySink(ctx=ctx, gateway=self._plugin._runtime.gateway)
-        event = CompatEvent(ctx=ctx, sink=sink)
-        if not self._plugin._event_might_match(event):
-            return RuntimeHookResult()
-        if getattr(ctx, "agent", None) is not None and hasattr(ctx.agent, "skills"):
-            ctx.agent.skills = []
-        run_id = getattr(getattr(ctx, "run", None), "run_id", "")
-        logger.info(
-            "link_resolver on_event matched: run_id=%s conversation_id=%s",
-            run_id,
-            getattr(getattr(ctx, "event", None), "conversation_id", ""),
-        )
+    @asynccontextmanager
+    async def read_lock(self):
+        async with self._cond:
+            while self._writer_active or self._writers_waiting > 0:
+                await self._cond.wait()
+            self._readers += 1
         try:
-            await self._plugin._dispatch_event(event)
-            await event.flush()
-            logger.info(
-                "link_resolver on_event completed: run_id=%s action_count=%s",
-                run_id,
-                len(getattr(ctx, "actions", []) or []),
-            )
-        except Exception:
-            logger.exception(
-                "link_resolver on_event dispatch failed: run_id=%s",
-                run_id,
-            )
-        return RuntimeHookResult(action="skip_agent")
+            yield
+        finally:
+            async with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @asynccontextmanager
+    async def write_lock(self):
+        async with self._cond:
+            self._writers_waiting += 1
+            try:
+                while self._writer_active or self._readers > 0:
+                    await self._cond.wait()
+                self._writer_active = True
+            except BaseException:
+                self._writers_waiting -= 1
+                if not self._writer_active and self._writers_waiting == 0:
+                    self._cond.notify_all()
+                raise
+            else:
+                self._writers_waiting -= 1
+        try:
+            yield
+        finally:
+            async with self._cond:
+                self._writer_active = False
+                self._cond.notify_all()
 
 
 class Plugin(RuntimePlugin):
@@ -81,11 +88,13 @@ class Plugin(RuntimePlugin):
         self._legacy_module: Any | None = None
         self._registry: Any | None = None
         self._resolver: Any | None = None
-        self._on_event_hook = LinkResolverOnEventHook(self)
-        self._dispatch_lock = asyncio.Lock()
+        self._rw_lock = _AsyncRWLock()
+        self._allow_refresh_config = False
+        self._active_tasks: set[asyncio.Task[Any]] = set()
 
     async def setup(self, runtime: RuntimePluginContext) -> None:
         self._runtime = runtime
+        self._active_tasks = set()
         set_runtime_state(
             data_dir=runtime.data_dir,
             gateway=runtime.gateway,
@@ -104,10 +113,108 @@ class Plugin(RuntimePlugin):
         except Exception:
             logger.exception("link_resolver initialize failed")
 
+        # 常规并发解析 (读锁) 下屏蔽各平台 handler 内部重复调用 _refresh_config(),
+        # 避免并发截断重写磁盘 Cookie 文件或重建共享提取器; 仅在写锁切换临时配置时放开刷新.
+        orig_refresh = self._resolver._refresh_config
+        self._allow_refresh_config = False
+
+        def _guarded_refresh() -> None:
+            if self._allow_refresh_config:
+                orig_refresh()
+
+        self._resolver._refresh_config = _guarded_refresh
+
+        if runtime.scope is not None:
+            runtime.scope.add_inbound_middleware(
+                InboundMiddleware(
+                    name="link_resolver.inbound",
+                    handler=self._handle_inbound,
+                    priority=20,
+                    description="识别 B站/抖音/小红书/微博/X/YouTube 等链接, 即时贴表情并并行解析发送",
+                )
+            )
+            runtime.scope.on_dispose(self._dispose)
+
+    async def _dispose(self) -> None:
+        """卸载或停机时取消仍在运行中的入站解析任务."""
+
+        tasks = list(self._active_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def hooks(self) -> list[tuple[RuntimeHookPoint, RuntimeHook]]:
-        if self._resolver is None:
-            return []
-        return [(RuntimeHookPoint.ON_EVENT, self._on_event_hook)]
+        return []
+
+    async def _handle_inbound(self, inbound: InboundContext, next_handler: InboundNext) -> None:
+        """入站洋葱中间件: 命中受支持链接时立即独立解析并跳过防抖与接话判断.
+
+        链接解析不受会话的 `record_only` 准入模式拦截; 只有非聊天消息和系统内部通知会直接放行,
+        未配置会话的 `silent_drop` 在进入插件链之前已经退出.
+        """
+
+        if not self._resolver or not self._legacy_module or self._runtime is None:
+            await next_handler(inbound.event, inbound.decision)
+            return
+        if not inbound.event.is_message or is_system_notify_event(inbound.event):
+            await next_handler(inbound.event, inbound.decision)
+            return
+
+        probe_ctx = SimpleNamespace(
+            run=SimpleNamespace(run_id="probe"),
+            event=inbound.event,
+            actions=[],
+            metadata={},
+        )
+        probe_sink = DeliverySink(ctx=probe_ctx, gateway=self._runtime.gateway)
+        probe_event = CompatEvent(ctx=probe_ctx, sink=probe_sink)
+        # 在读锁内执行探针, 防止工具持有写锁临时篡改配置时产生误命中或漏判
+        async with self._rw_lock.read_lock():
+            matched = self._event_might_match(probe_event) and self._resolver._is_group_allowed(probe_event)
+        if not matched:
+            await next_handler(inbound.event, inbound.decision)
+            return
+
+        # 命中链接: 通过独立轻量 Run 立即入库、即时贴表情并下载发送, 不经过防抖/接话判断/主聊天串行锁
+        await inbound.run_detached(self._run_detached_resolve)
+
+    async def _run_detached_resolve(self, ctx: Any) -> None:
+        """在独立轻量 Run 内执行链接解析并把产物挂到 ctx.actions 经 Outbox 发送."""
+
+        if not self._resolver or not self._legacy_module or self._runtime is None:
+            return
+        sink = DeliverySink(ctx=ctx, gateway=self._runtime.gateway)
+        event = CompatEvent(ctx=ctx, sink=sink)
+        run_id = getattr(getattr(ctx, "run", None), "run_id", "")
+        logger.info(
+            "link_resolver inbound matched: run_id=%s conversation_id=%s",
+            run_id,
+            getattr(getattr(ctx, "event", None), "conversation_id", ""),
+        )
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_tasks.add(current_task)
+        try:
+            await self._dispatch_event(event)
+            await event.flush()
+            logger.info(
+                "link_resolver inbound completed: run_id=%s action_count=%s",
+                run_id,
+                len(getattr(ctx, "actions", []) or []),
+            )
+        except asyncio.CancelledError:
+            logger.info("link_resolver inbound cancelled: run_id=%s", run_id)
+            raise
+        except Exception:
+            logger.exception(
+                "link_resolver inbound dispatch failed: run_id=%s",
+                run_id,
+            )
+        finally:
+            if current_task is not None:
+                self._active_tasks.discard(current_task)
 
     def runtime_tools(self) -> list[RuntimeToolRegistration]:
         if self._resolver is None:
@@ -246,7 +353,7 @@ class Plugin(RuntimePlugin):
         return bool(self._matched_handlers(text))
 
     async def _dispatch_event(self, event: CompatEvent) -> bool:
-        async with self._dispatch_lock:
+        async with self._rw_lock.read_lock():
             return await self._dispatch_event_unlocked(event)
 
     async def _dispatch_event_unlocked(self, event: CompatEvent) -> bool:
@@ -294,11 +401,15 @@ class Plugin(RuntimePlugin):
         ) or 120
         started_at = asyncio.get_running_loop().time()
 
-        async with self._dispatch_lock:
+        async with self._rw_lock.write_lock():
             previous_config = deepcopy(getattr(self._resolver, "config", {}) or {})
             try:
                 self._resolver.config = self._build_tool_config(arguments)
-                self._resolver._refresh_config()
+                self._allow_refresh_config = True
+                try:
+                    self._resolver._refresh_config()
+                finally:
+                    self._allow_refresh_config = False
                 try:
                     handled = await asyncio.wait_for(
                         self._dispatch_event_unlocked(event),
@@ -326,7 +437,11 @@ class Plugin(RuntimePlugin):
                     )
             finally:
                 self._resolver.config = previous_config
-                self._resolver._refresh_config()
+                self._allow_refresh_config = True
+                try:
+                    self._resolver._refresh_config()
+                finally:
+                    self._allow_refresh_config = False
 
         actions = list(adapter_ctx.actions)
         for plan in actions:

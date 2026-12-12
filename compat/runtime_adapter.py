@@ -65,6 +65,38 @@ class CompatBot:
         emoji_type: str = "1",
         set: bool = True,
     ) -> dict[str, Any] | None:
+        """给原消息贴表情回应.
+
+        在正常消息解析模式下直接通过网关即时发出, 让群友在发完链接瞬间就看到反馈;
+        仅在无网关或工具调用模式下回退为延迟动作队列.
+        """
+
+        is_tool_mode = bool(getattr(self._ctx, "metadata", {}).get("tool_name"))
+        if self._gateway is not None and not is_tool_mode:
+            params: dict[str, Any] = {
+                "message_id": message_id,
+                "emoji_id": emoji_id,
+                "set": bool(set),
+            }
+            if emoji_type:
+                params["emoji_type"] = str(emoji_type)
+            try:
+                response = await self._gateway.call_api("set_msg_emoji_like", params)
+                logger.info(
+                    "link_resolver 即时贴表情: message_id=%s emoji_id=%s",
+                    message_id,
+                    emoji_id,
+                )
+                return response if isinstance(response, dict) else {"status": "ok"}
+            except Exception as exc:
+                logger.warning(
+                    "link_resolver 即时贴表情失败, 跳过不阻断解析: message_id=%s emoji_id=%s error=%s",
+                    message_id,
+                    emoji_id,
+                    exc,
+                )
+                return {"status": "failed", "error": str(exc)}
+
         self._ctx.actions.append(
             PlannedAction(
                 action_id=f"action:{self._ctx.run.run_id}:link_resolver:reaction:{message_id}:{emoji_id}",
@@ -92,6 +124,20 @@ class DeliverySink:
         self._counter = 0
         self._pending: list[CompatResult] = []
         self.direct_send_count = 0
+        self._batch_id = f"link_resolver:{self.ctx.run.run_id}"
+        self._first_auto_reply_marked = False
+
+    def _action_metadata(self, *, can_auto_reply: bool = True) -> dict[str, Any]:
+        """为本轮解析动作构造批次元数据, 避免开启自动引用时每条消息都重复带 reply_to."""
+
+        meta: dict[str, Any] = {
+            "origin": "link_resolver",
+            "message_batch_id": self._batch_id,
+        }
+        if can_auto_reply and not self._first_auto_reply_marked:
+            self._first_auto_reply_marked = True
+            meta["message_batch_first_send"] = True
+        return meta
 
     def has_output(self) -> bool:
         return bool(self.ctx.actions) or bool(self._pending) or self.direct_send_count > 0
@@ -139,7 +185,7 @@ class DeliverySink:
                     payload={"text": text},
                 ),
                 thread_content=text,
-                metadata={"origin": "link_resolver"},
+                metadata=self._action_metadata(can_auto_reply=True),
             )
         )
 
@@ -153,6 +199,9 @@ class DeliverySink:
             for component in components
         ]
         outbound = self._outbound_message_from_segments(segments)
+        is_pure_video = bool(outbound.parts) and all(
+            isinstance(part, OutboundVideoPart) for part in outbound.parts
+        )
         self.ctx.actions.append(
             PlannedAction(
                 action_id=f"action:{self.ctx.run.run_id}:link_resolver:{self._counter}",
@@ -163,7 +212,7 @@ class DeliverySink:
                     reply_to=outbound.reply_to,
                 ),
                 thread_content=self._thread_content_from_segments(segments),
-                metadata={"origin": "link_resolver"},
+                metadata=self._action_metadata(can_auto_reply=not is_pure_video),
             )
         )
 

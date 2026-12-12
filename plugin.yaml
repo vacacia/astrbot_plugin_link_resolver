@@ -4,6 +4,7 @@ plugin:
   description: "解析并发送 B站/抖音/小红书/微博/X/YouTube 链接, 可选用 yt-dlp 解析其他视频站"
   entrypoint: plugins.link_resolver:Plugin
   version: "1.0.16"
+  default_priority: 20
   tools:
     - link_resolver
   default_config:
