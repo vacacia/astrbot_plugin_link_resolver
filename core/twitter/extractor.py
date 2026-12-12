@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -52,10 +52,11 @@ class TwitterResult:
     video_urls: list[str]
     source_url: str
     tweet_id: str | None = None
+    gif_urls: list[str] = field(default_factory=list)
 
     @property
     def has_media(self) -> bool:
-        return bool(self.image_urls or self.video_urls)
+        return bool(self.image_urls or self.video_urls or self.gif_urls)
 
 
 class TwitterParseError(RuntimeError):
@@ -176,11 +177,22 @@ class TwitterExtractor:
 
         video_urls: list[str] = []
         seen_videos: set[str] = set()
+        gif_urls: list[str] = []
+        seen_gifs: set[str] = set()
+        gif_types = {"gif", "animated_gif"}
+
         for video in media.get("videos", []) or []:
             if not isinstance(video, dict):
                 continue
             url = str(video.get("url") or "").strip()
-            if url and url not in seen_videos:
+            if not url:
+                continue
+            video_type = str(video.get("type") or "").strip().lower()
+            if video_type in gif_types:
+                if url not in seen_gifs:
+                    seen_gifs.add(url)
+                    gif_urls.append(url)
+            elif url not in seen_videos and url not in seen_gifs:
                 seen_videos.add(url)
                 video_urls.append(url)
 
@@ -194,7 +206,15 @@ class TwitterExtractor:
             if item_type == "photo" and url not in seen_images:
                 seen_images.add(url)
                 image_urls.append(url)
-            elif item_type in {"video", "gif"} and url not in seen_videos:
+            elif item_type in gif_types:
+                # 若 videos 列表里缺少 type 字段导致先前误归入 video_urls, 在此修正升格为 gif
+                if url in seen_videos:
+                    seen_videos.remove(url)
+                    video_urls = [v for v in video_urls if v != url]
+                if url not in seen_gifs:
+                    seen_gifs.add(url)
+                    gif_urls.append(url)
+            elif item_type == "video" and url not in seen_videos and url not in seen_gifs:
                 seen_videos.add(url)
                 video_urls.append(url)
 
@@ -202,7 +222,11 @@ class TwitterExtractor:
         if isinstance(external_media, dict):
             url = str(external_media.get("url") or "").strip()
             media_type = str(external_media.get("type") or "").strip().lower()
-            if url and media_type in {"video", "gif"} and url not in seen_videos:
+            if url and media_type in gif_types:
+                if url not in seen_gifs and url not in seen_videos:
+                    seen_gifs.add(url)
+                    gif_urls.append(url)
+            elif url and media_type == "video" and url not in seen_videos and url not in seen_gifs:
                 seen_videos.add(url)
                 video_urls.append(url)
 
@@ -229,6 +253,7 @@ class TwitterExtractor:
             video_urls=video_urls,
             source_url=_normalize_url(source_url),
             tweet_id=self._extract_tweet_id(source_url),
+            gif_urls=gif_urls,
         )
 
     @staticmethod

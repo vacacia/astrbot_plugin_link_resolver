@@ -3,7 +3,7 @@ plugin:
   display_name: Link Resolver
   description: "解析并发送 B站/抖音/小红书/微博/X/YouTube 链接, 可选用 yt-dlp 解析其他视频站"
   entrypoint: plugins.link_resolver:Plugin
-  version: "1.0.15"
+  version: "1.0.16"
   tools:
     - link_resolver
   default_config:
@@ -60,6 +60,7 @@ plugin:
       concurrent_download: true
       auto_unmerge_threshold_mb: 50
       qq_image_size_limit_mb: 30
+      cookies: ""
     general_settings:
       retry_count: 3
       reaction_emoji_enabled: true
@@ -315,6 +316,11 @@ plugin:
           qq_image_size_limit_mb:
             type: integer
             title: "QQ 图片大小限制(MB)"
+          cookies:
+            type: string
+            format: textarea
+            title: "Cookies"
+            description: "可选. 支持粘贴浏览器请求头 Cookie 字符串(k=v;...)或 Cookie 插件导出的 JSON 数组"
       general_settings:
         type: object
         title: "通用设置"

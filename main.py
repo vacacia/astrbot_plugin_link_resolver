@@ -72,7 +72,7 @@ SUMMARY_MODE_CARD = "渲染卡片"
     "link_resolver",
     "acacia",
     "解析 & 下载 Bilibili/抖音/小红书/微博/X/YouTube/通用站点(yt-dlp)",
-    "1.0.15",
+    "1.0.16",
 )
 class LinkResolverPlugin(
     BilibiliMixin,
@@ -394,6 +394,17 @@ class LinkResolverPlugin(
         self.xhs_concurrent_download = bool(
             self._get_config_value("xhs_settings.concurrent_download", True)
         )
+        xhs_cookies_str = str(
+            self._get_config_value("xhs_settings.cookies", "")
+        ).strip()
+        xhs_extractor = getattr(self, "xhs_extractor", None)
+        if xhs_extractor is not None:
+            xhs_extractor.set_cookie(xhs_cookies_str)
+            self.xhs_cookie_enabled = xhs_extractor.has_user_cookie()
+        else:
+            self.xhs_cookie_enabled = bool(
+                XiaohongshuExtractor._parse_cookie_header(xhs_cookies_str)
+            )
 
         # 通用配置
         self.retry_count = max(
@@ -467,7 +478,7 @@ class LinkResolverPlugin(
             else "关闭"
         )
         logger.info(
-            "📹 LinkResolver 配置: 平台=%s, B站(画质=%s,合并=%s,摘要=%s,时长<=%s), 抖音(合并=%s,摘要=%s), 小红书(原图=%s,摘要=%s,大图转文件=%s), 微博(原图=%s,合并=%s,Cookie=%s), X(合并=%s,最多=%d), YouTube(最高=%sp,编码=%s,时长<=%ss,合并=%s), 字体(自动安装=%s,主字体=%s,Emoji=%s), 重试=%d",
+            "📹 LinkResolver 配置: 平台=%s, B站(画质=%s,合并=%s,摘要=%s,时长<=%s), 抖音(合并=%s,摘要=%s), 小红书(原图=%s,摘要=%s,大图转文件=%s,Cookie=%s), 微博(原图=%s,合并=%s,Cookie=%s), X(合并=%s,最多=%d), YouTube(最高=%sp,编码=%s,时长<=%ss,合并=%s), 字体(自动安装=%s,主字体=%s,Emoji=%s), 重试=%d",
             "/".join(enabled_list) if enabled_list else "无",
             self.video_quality.name,
             "开" if self.bili_merge_send else "关",
@@ -478,6 +489,7 @@ class LinkResolverPlugin(
             "开" if self.xhs_download_original else "关",
             "卡片" if self.xhs_render_card else "文字",
             xhs_image_limit_label,
+            "开" if self.xhs_cookie_enabled else "关",
             "开" if self.weibo_download_original else "关",
             "开" if self.weibo_merge_send else "关",
             "开" if self.weibo_cookie_enabled else "关",

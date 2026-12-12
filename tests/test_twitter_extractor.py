@@ -197,7 +197,60 @@ class TestTwitterExtractor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.text, "纯文本")
         self.assertEqual(result.image_urls, [])
         self.assertEqual(result.video_urls, [])
+        self.assertEqual(result.gif_urls, [])
         self.assertFalse(result.has_media)
+
+    def test_build_result_separates_gif_from_videos_without_duplicates(self):
+        extractor = TwitterExtractor()
+        gif_url = "https://video.twimg.com/tweet_video/HYqFKNxbEAAnvRj.mp4"
+        video_url = "https://video.twimg.com/ext_tw_video/demo.mp4"
+        payload = {
+            "tweet": {
+                "text": "2026最具代表性的GIF誕生",
+                "created_at": "Fri Dec 04 12:00:00 +0000 2026",
+                "author": {"name": "MDM", "screen_name": "mdm420xx"},
+                "media": {
+                    "videos": [
+                        {"url": gif_url, "type": "gif"},
+                        {"url": video_url, "type": "video"},
+                    ],
+                    "all": [
+                        {"url": gif_url, "type": "gif"},
+                        {"url": video_url, "type": "video"},
+                    ],
+                },
+            }
+        }
+
+        result = extractor._build_result(
+            payload, "https://x.com/mdm420xx/status/2128783970213265887"
+        )
+
+        self.assertTrue(result.has_media)
+        self.assertEqual(result.gif_urls, [gif_url])
+        self.assertEqual(result.video_urls, [video_url])
+        self.assertEqual(result.image_urls, [])
+
+    def test_build_result_promotes_untyped_video_to_gif_when_all_marks_gif(self):
+        extractor = TwitterExtractor()
+        gif_url = "https://video.twimg.com/tweet_video/demo.mp4"
+        payload = {
+            "tweet": {
+                "text": "GIF",
+                "author": {"name": "GifUser", "screen_name": "gifuser"},
+                "media": {
+                    "videos": [{"url": gif_url}],
+                    "all": [{"url": gif_url, "type": "animated_gif"}],
+                },
+            }
+        }
+
+        result = extractor._build_result(
+            payload, "https://x.com/gifuser/status/1234567890123456789"
+        )
+
+        self.assertEqual(result.gif_urls, [gif_url])
+        self.assertEqual(result.video_urls, [])
 
 
 if __name__ == "__main__":

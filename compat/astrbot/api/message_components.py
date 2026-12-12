@@ -1,16 +1,52 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
+from enum import Enum
+import json
 from pathlib import Path
 from typing import Any
 
 from .event import MessageChain
 
 
+class ComponentType(str, Enum):
+    Plain = "Plain"
+    Image = "Image"
+    Video = "Video"
+    Record = "Record"
+    File = "File"
+    Node = "Node"
+    Nodes = "Nodes"
+    Json = "Json"
+
+
 @dataclass
 class BaseMessageComponent:
-    type: str
+    type: str = ""
+
+    def __init__(
+        self,
+        type: str | ComponentType | None = None,
+        **kwargs: Any,
+    ) -> None:
+        raw_type = type if type is not None else getattr(self.__class__, "type", "")
+        if isinstance(raw_type, Enum):
+            self.type = str(raw_type.value).lower()
+        else:
+            self.type = str(raw_type)
+
+        # 兼容未加 @dataclass 的 Pydantic 风格子类(例如 _OneBotGifImage)的类默认字段与关键字参数
+        for cls in reversed(self.__class__.__mro__):
+            if cls in (BaseMessageComponent, object):
+                continue
+            annotations = getattr(cls, "__annotations__", {}) or {}
+            for attr_name in annotations:
+                if attr_name == "type" or attr_name.startswith("_"):
+                    continue
+                if attr_name in cls.__dict__:
+                    setattr(self, attr_name, cls.__dict__[attr_name])
+        for key, value in kwargs.items():
+            setattr(self, key, value)
 
     def toDict(self) -> dict[str, Any]:
         return self.to_dict_sync()
@@ -19,7 +55,17 @@ class BaseMessageComponent:
         return self.to_dict_sync()
 
     def to_dict_sync(self) -> dict[str, Any]:
-        raise NotImplementedError
+        seg_type = (
+            str(self.type.value).lower()
+            if isinstance(self.type, Enum)
+            else str(self.type).lower()
+        )
+        data = {
+            key: value
+            for key, value in vars(self).items()
+            if key != "type" and not key.startswith("_") and value is not None
+        }
+        return {"type": seg_type, "data": data}
 
 
 @dataclass
