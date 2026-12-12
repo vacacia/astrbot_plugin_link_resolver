@@ -124,6 +124,7 @@ ffmpeg -version
 | `xhs_settings.concurrent_download` | 并发下载图集图片 | ✅ 开启 |
 | `xhs_settings.auto_unmerge_threshold_mb` | 图片总大小超过此值时停止合并转发 (MB) | 50 |
 | `xhs_settings.qq_image_size_limit_mb` | 单张图片超过此值时转为文件发送 (MB) | 30 |
+| `xhs_settings.cookies` | 可选. 小红书网页端 Cookie 字符串或 JSON 数组 | 空 |
 
 ### X 设置
 
@@ -190,7 +191,7 @@ ffmpeg -version
 
 - 纯文字推文：始终合并转发，先发信息节点，再发完整正文（超长自动分成多个气泡）
 - 纯图片推文：始终合并转发，信息节点和正文节点之后是图片
-- 单视频推文：按 `twitter_settings.merge_send` 决定是否合并转发
+- 单视频/单 GIF 推文: 按 `twitter_settings.merge_send` 决定是否合并转发(动图自动尝试转 GIF 动画表情发送, 超限或无 FFmpeg 回退原 MP4)
 - 多视频或图文混合推文：始终合并转发，避免非合并模式下丢媒体
 - 当前不提供代理配置
 ---

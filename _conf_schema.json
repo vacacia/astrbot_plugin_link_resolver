@@ -340,6 +340,12 @@
                 "type": "bool",
                 "hint": "开启后同时下载多张图片，大幅提升图集解析速度；关闭则逐张串行下载。如遇下载异常可尝试关闭。",
                 "default": true
+            },
+            "cookies": {
+                "description": "小红书Cookies",
+                "type": "string",
+                "hint": "可选. 支持粘贴浏览器请求头 Cookie 字符串(k=v;...)或 Cookie 插件导出的 JSON 数组. 留空时默认以无 Cookie 模式解析公开笔记; 如遇部分受限笔记可配置以提升成功率.",
+                "default": ""
             }
         }
     },

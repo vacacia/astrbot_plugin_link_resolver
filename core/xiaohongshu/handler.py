@@ -20,7 +20,7 @@ from ..common import (
 )
 from ..common.file_lifecycle import save_image_file
 from . import (
-    XHS_HEADERS,
+    XHS_DOWNLOAD_HEADERS,
     XiaohongshuParseError,
     XiaohongshuResult,
     XiaohongshuRetryableError,
@@ -65,17 +65,18 @@ class XiaohongshuMixin:
     # region 下载与渲染
     @staticmethod
     def _xhs_download_headers(referer: str | None) -> dict[str, str]:
-        headers = dict(XHS_HEADERS)
+        headers = dict(XHS_DOWNLOAD_HEADERS)
         if referer:
             headers["Referer"] = referer
-        headers["Origin"] = "https://www.xiaohongshu.com"
-        headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
-        headers["Accept-Language"] = "zh-CN,zh;q=0.9"
         return headers
 
     @staticmethod
     def _is_retryable_xhs_exception(exc: Exception) -> bool:
-        if isinstance(exc, (asyncio.TimeoutError, XiaohongshuRetryableError)):
+        if isinstance(exc, XiaohongshuRetryableError):
+            return True
+        if isinstance(exc, XiaohongshuParseError):
+            return False
+        if isinstance(exc, asyncio.TimeoutError):
             return True
         text = str(exc).lower()
         retryable_patterns = (
