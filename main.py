@@ -264,6 +264,12 @@ class LinkResolverPlugin(
         self.twitter_merge_send = bool(
             self._get_config_value("twitter_settings.merge_send", False)
         )
+        gif_over_limit_action = str(
+            self._get_config_value(
+                "twitter_settings.gif_over_limit_action", "改发高清 GIF 文件"
+            )
+        ).strip()
+        self.twitter_gif_file_fallback = gif_over_limit_action == "改发高清 GIF 文件"
 
         # 通用站点(yt-dlp 兜底)配置
         generic_height_options = {

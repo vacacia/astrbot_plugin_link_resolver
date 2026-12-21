@@ -24,6 +24,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.message_components import (
     BaseMessageComponent,
     ComponentType,
+    File,
     Image,
     Node,
     Nodes,
@@ -69,13 +70,22 @@ def split_twitter_text(text: str, limit: int = TWITTER_TEXT_CHUNK_SIZE) -> list[
 # endregion
 
 
-# region OneBot 动画表情组件
+# region OneBot 动画表情与文件组件
 class _OneBotGifImage(BaseMessageComponent):
-    """透传 OneBot image 的 sub_type=1(动画表情), 避免 AstrBot 默认 Image 丢弃 sub_type."""
+    """透传 OneBot image 的 sub_type=1(动画表情) 与 summary, 避免 AstrBot 默认 Image 丢弃扩展字段."""
 
     type: ComponentType = ComponentType.Image
     file: str
     sub_type: int = 1
+    summary: str = "[动画表情]"
+
+
+class _OneBotGifFile(BaseMessageComponent):
+    """透传 OneBot file 段(base64://), 跨容器/跨主机发送大 GIF 文件不依赖共享路径."""
+
+    type: ComponentType = ComponentType.File
+    file: str
+    name: str
 
 
 def _is_onebot_event(event: AstrMessageEvent) -> bool:
@@ -95,7 +105,7 @@ def _is_onebot_event(event: AstrMessageEvent) -> bool:
 async def _build_twitter_gif_component(
     event: AstrMessageEvent, gif_path: Path
 ) -> BaseMessageComponent:
-    """构造 X GIF 发送组件: OneBot 平台带 sub_type=1, 其他平台使用标准 Image."""
+    """构造 X GIF 动画表情组件: OneBot 平台带 sub_type=1, 其他平台使用标准 Image."""
     if _is_onebot_event(event):
         raw_bytes = await asyncio.to_thread(gif_path.read_bytes)
         b64 = base64.b64encode(raw_bytes).decode("ascii")
@@ -103,15 +113,34 @@ async def _build_twitter_gif_component(
             "🎞️ X GIF 使用 OneBot 动画表情组件发送: sub_type=1, size=%.2fMB",
             len(raw_bytes) / (1024 * 1024),
         )
-        return _OneBotGifImage(file=f"base64://{b64}", sub_type=1)
+        return _OneBotGifImage(
+            file=f"base64://{b64}", sub_type=1, summary="[动画表情]"
+        )
     return Image.fromFileSystem(str(gif_path.resolve()))
+
+
+async def _build_twitter_gif_file_component(
+    event: AstrMessageEvent, gif_path: Path, filename: str
+) -> BaseMessageComponent:
+    """构造 X 大 GIF 文件组件: OneBot 平台走 base64://, 其他平台使用标准 File."""
+    if _is_onebot_event(event):
+        raw_bytes = await asyncio.to_thread(gif_path.read_bytes)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        logger.debug(
+            "📎 X GIF 使用 OneBot 文件组件发送: name=%s, size=%.2fMB",
+            filename,
+            len(raw_bytes) / (1024 * 1024),
+        )
+        return _OneBotGifFile(file=f"base64://{b64}", name=filename)
+    return File(name=filename, file=str(gif_path.resolve()))
 
 
 # endregion
 
 
 # region X GIF 转码配置与辅助
-TWITTER_GIF_MAX_BYTES = 1_000_000  # 1,000,000 字节(约 976.6KB), 稳低于 QQ 1MB 动图硬红线
+TWITTER_GIF_MAX_BYTES = 1_000_000  # 1,000,000 字节(约 976.6KB), 稳低于 QQ 移动端 1MB 动图硬红线
+TWITTER_GIF_FILE_MAX_BYTES = 10_000_000  # 10MB 文件模式上限(经 base64 约 13.3MB, 稳低于 16MiB WS 单帧限制)
 TWITTER_GIF_MAX_DURATION_SEC = 15.0  # 超过 15 秒的伪 GIF 直接回退原 MP4
 TWITTER_GIF_FFMPEG_TIMEOUT_SEC = 30.0  # 单档 ffmpeg 转码超时保护
 TWITTER_GIF_PROBE_TIMEOUT_SEC = 10.0  # ffprobe 探针超时保护
@@ -332,21 +361,28 @@ class TwitterMixin:
         return duration, src_fps
 
     async def _convert_twitter_gif(self, video_path: Path) -> Path | None:
-        """按质量优先四档阶梯将 X GIF (MP4) 转码为 <= 1MB 的真 GIF; 失败或超限返回 None 回退原视频."""
+        """按质量优先四档阶梯将 X GIF (MP4) 转码为真 GIF.
+
+        优先压入 1MB 以内用于动画表情发送; 若开启了大 GIF 文件回退,
+        沿途暂存第一份画质最高且 <= 10MB 的产物, 全部档位均超 1MB 时直接返回该高清文件,
+        无需重复转码; 失败或连 10MB 也超限时返回 None 回退原 MP4.
+        """
         if not shutil.which("ffmpeg"):
             logger.debug("⏭️ 未检测到 ffmpeg, X GIF 回退原 MP4 发送")
             return None
 
+        allow_file_fallback = bool(getattr(self, "twitter_gif_file_fallback", True))
         src_size = await asyncio.to_thread(
             lambda: video_path.stat().st_size if video_path.exists() else 0
         )
         duration, src_fps = await self._probe_twitter_video_meta(video_path)
         logger.debug(
-            "🎞️ X GIF 准备转码: src=%.2fKB, duration=%s, fps=%s, limit=%.1fKB",
+            "🎞️ X GIF 准备转码: src=%.2fKB, duration=%s, fps=%s, limit=%.1fKB, file_fallback=%s",
             src_size / 1024,
             f"{duration:.2f}s" if duration is not None else "未知",
             f"{src_fps:.2f}" if src_fps is not None else "未知",
             TWITTER_GIF_MAX_BYTES / 1024,
+            "开" if allow_file_fallback else "关",
         )
         if duration is not None and duration > TWITTER_GIF_MAX_DURATION_SEC:
             logger.debug(
@@ -359,92 +395,139 @@ class TwitterMixin:
         gif_path = video_path.with_name(f"{video_path.stem}.gif")
         if gif_path == video_path:
             gif_path = video_path.with_name(f"{video_path.stem}_converted.gif")
+        best_file_candidate: Path | None = None
+        best_file_size = 0
+        best_file_preset = ""
 
-        for preset in TWITTER_GIF_PRESETS:
-            vf = _build_gif_filter_graph(preset, src_fps)
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(video_path),
-                "-vf",
-                vf,
-                "-loop",
-                "0",
-                str(gif_path),
-            ]
-            tier_start = time.perf_counter()
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                _, stderr = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=TWITTER_GIF_FFMPEG_TIMEOUT_SEC,
+        try:
+            for preset in TWITTER_GIF_PRESETS:
+                vf = _build_gif_filter_graph(preset, src_fps)
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(video_path),
+                    "-vf",
+                    vf,
+                    "-loop",
+                    "0",
+                    str(gif_path),
+                ]
+                tier_start = time.perf_counter()
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                 )
-            except asyncio.CancelledError:
-                process.kill()
-                await process.wait()
-                await asyncio.to_thread(gif_path.unlink, missing_ok=True)
-                raise
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-                await asyncio.to_thread(gif_path.unlink, missing_ok=True)
-                logger.warning(
-                    "⚠️ X GIF 转码超时(档位=%s, >%.0fs), 回退原 MP4 发送",
-                    preset.name,
-                    TWITTER_GIF_FFMPEG_TIMEOUT_SEC,
-                )
-                return None
+                try:
+                    _, stderr = await asyncio.wait_for(
+                        process.communicate(),
+                        timeout=TWITTER_GIF_FFMPEG_TIMEOUT_SEC,
+                    )
+                except asyncio.CancelledError:
+                    process.kill()
+                    await process.wait()
+                    await asyncio.to_thread(gif_path.unlink, missing_ok=True)
+                    raise
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+                    await asyncio.to_thread(gif_path.unlink, missing_ok=True)
+                    logger.warning(
+                        "⚠️ X GIF 转码超时(档位=%s, >%.0fs), 回退原 MP4 发送",
+                        preset.name,
+                        TWITTER_GIF_FFMPEG_TIMEOUT_SEC,
+                    )
+                    return None
 
-            tier_elapsed = time.perf_counter() - tier_start
-            if process.returncode != 0:
-                err_msg = stderr.decode("utf-8", errors="ignore").strip()
-                await asyncio.to_thread(gif_path.unlink, missing_ok=True)
-                logger.warning(
-                    "⚠️ X GIF 转码失败(档位=%s, 耗时=%.2fs): %s, 回退原 MP4 发送",
+                tier_elapsed = time.perf_counter() - tier_start
+                if process.returncode != 0:
+                    err_msg = stderr.decode("utf-8", errors="ignore").strip()
+                    await asyncio.to_thread(gif_path.unlink, missing_ok=True)
+                    logger.warning(
+                        "⚠️ X GIF 转码失败(档位=%s, 耗时=%.2fs): %s, 回退原 MP4 发送",
+                        preset.name,
+                        tier_elapsed,
+                        err_msg[:200],
+                    )
+                    return None
+
+                gif_size = await asyncio.to_thread(
+                    lambda: gif_path.stat().st_size if gif_path.exists() else 0
+                )
+                if gif_size <= 0:
+                    await asyncio.to_thread(gif_path.unlink, missing_ok=True)
+                    logger.warning(
+                        "⚠️ X GIF 转码输出为空(档位=%s, 耗时=%.2fs), 回退原 MP4 发送",
+                        preset.name,
+                        tier_elapsed,
+                    )
+                    return None
+
+                logger.debug(
+                    "🎞️ X GIF 档位完成: preset=%s, size=%.1fKB/%.1fKB, 耗时=%.2fs",
                     preset.name,
+                    gif_size / 1024,
+                    TWITTER_GIF_MAX_BYTES / 1024,
                     tier_elapsed,
-                    err_msg[:200],
                 )
-                return None
+                if gif_size <= TWITTER_GIF_MAX_BYTES:
+                    if best_file_candidate is not None:
+                        await asyncio.to_thread(
+                            best_file_candidate.unlink, missing_ok=True
+                        )
+                        best_file_candidate = None
+                    return gif_path
 
-            gif_size = await asyncio.to_thread(
-                lambda: gif_path.stat().st_size if gif_path.exists() else 0
-            )
-            if gif_size <= 0:
+                # 开启文件回退时, 保留沿途第一份画质最高且 <= 10MB 的产物, 避免重复转码
+                if (
+                    allow_file_fallback
+                    and best_file_candidate is None
+                    and gif_size <= TWITTER_GIF_FILE_MAX_BYTES
+                ):
+                    candidate_path = video_path.with_name(f"{video_path.stem}_hq.gif")
+                    await asyncio.to_thread(gif_path.replace, candidate_path)
+                    best_file_candidate = candidate_path
+                    best_file_size = gif_size
+                    best_file_preset = preset.name
+                    logger.debug(
+                        "📎 X GIF 暂存高清文件候选: preset=%s, size=%.2fMB/%.1fMB",
+                        preset.name,
+                        gif_size / (1024 * 1024),
+                        TWITTER_GIF_FILE_MAX_BYTES / (1024 * 1024),
+                    )
+                    continue
+
+                # 超出上限, 删除当前产物继续尝试下一档
                 await asyncio.to_thread(gif_path.unlink, missing_ok=True)
-                logger.warning(
-                    "⚠️ X GIF 转码输出为空(档位=%s, 耗时=%.2fs), 回退原 MP4 发送",
-                    preset.name,
-                    tier_elapsed,
+
+            if best_file_candidate is not None:
+                logger.info(
+                    "📎 X GIF 全部 %d 档均超过 %.1fKB, 改用已转码的高清 GIF 文件发送: preset=%s, size=%.2fMB",
+                    len(TWITTER_GIF_PRESETS),
+                    TWITTER_GIF_MAX_BYTES / 1024,
+                    best_file_preset,
+                    best_file_size / (1024 * 1024),
                 )
-                return None
+                result_path = best_file_candidate
+                best_file_candidate = None
+                return result_path
 
-            logger.debug(
-                "🎞️ X GIF 档位完成: preset=%s, size=%.1fKB/%.1fKB, 耗时=%.2fs",
-                preset.name,
-                gif_size / 1024,
-                TWITTER_GIF_MAX_BYTES / 1024,
-                tier_elapsed,
+            logger.info(
+                "⏭️ X GIF 全部 %d 档均超过 %s 上限, 回退原 MP4 发送",
+                len(TWITTER_GIF_PRESETS),
+                (
+                    f"1MB/文件 {TWITTER_GIF_FILE_MAX_BYTES / 1_000_000:.0f}MB"
+                    if allow_file_fallback
+                    else f"{TWITTER_GIF_MAX_BYTES / 1024:.1f}KB"
+                ),
             )
-            if gif_size <= TWITTER_GIF_MAX_BYTES:
-                return gif_path
-
-            # 超出上限, 删除当前产物继续尝试下一档
-            await asyncio.to_thread(gif_path.unlink, missing_ok=True)
-
-        logger.info(
-            "⏭️ X GIF 全部 %d 档均超过 %.1fKB 上限, 回退原 MP4 发送",
-            len(TWITTER_GIF_PRESETS),
-            TWITTER_GIF_MAX_BYTES / 1024,
-        )
-        return None
+            return None
+        finally:
+            if best_file_candidate is not None:
+                await asyncio.to_thread(best_file_candidate.unlink, missing_ok=True)
 
     # endregion
 
@@ -555,8 +638,12 @@ class TwitterMixin:
 
         info_text = self._build_twitter_info(result)
         media_components: list[object] = []
+        standalone_file_components: list[BaseMessageComponent] = []
         media_paths: list[Path] = []
         failed_media = 0
+        allow_gif_file_fallback = bool(
+            getattr(self, "twitter_gif_file_fallback", True)
+        )
 
         # GIF 在配额与发送模式上视同视频, 保持和现有视频一致的发送行为
         all_video_items: list[tuple[str, bool]] = [
@@ -567,6 +654,7 @@ class TwitterMixin:
         image_urls = result.image_urls[:remaining]
 
         gif_convert_elapsed = 0.0
+        gif_file_index = 0
         try:
             download_start = time.perf_counter()
             for url, is_gif in video_items:
@@ -579,9 +667,30 @@ class TwitterMixin:
                         gif_convert_elapsed += time.perf_counter() - convert_start
                         if gif_path is not None:
                             media_paths.append(gif_path)
-                            media_components.append(
-                                await _build_twitter_gif_component(event, gif_path)
+                            gif_size = await asyncio.to_thread(
+                                lambda p=gif_path: p.stat().st_size if p.exists() else 0
                             )
+                            if (
+                                allow_gif_file_fallback
+                                and gif_size > TWITTER_GIF_MAX_BYTES
+                            ):
+                                gif_file_index += 1
+                                base_id = result.tweet_id or request_id
+                                suffix = (
+                                    f"_{gif_file_index}"
+                                    if len(result.gif_urls) > 1
+                                    else ""
+                                )
+                                gif_filename = f"x_{base_id}{suffix}.gif"
+                                standalone_file_components.append(
+                                    await _build_twitter_gif_file_component(
+                                        event, gif_path, gif_filename
+                                    )
+                                )
+                            else:
+                                media_components.append(
+                                    await _build_twitter_gif_component(event, gif_path)
+                                )
                         else:
                             media_components.append(
                                 Video.fromFileSystem(str(video_path.resolve()))
@@ -627,7 +736,11 @@ class TwitterMixin:
             )
             if gif_convert_elapsed > 0:
                 timing["gif_convert"] = gif_convert_elapsed
-            if result.has_media and not media_components:
+            if (
+                result.has_media
+                and not media_components
+                and not standalone_file_components
+            ):
                 logger.warning(
                     "⚠️ X 媒体下载全部失败%s, 下载耗时=%.2fs",
                     source_tag,
@@ -659,8 +772,12 @@ class TwitterMixin:
                     )
                     nodes.nodes.append(Node(uin=sender_uin, content=[merge_component]))
                 await event.send(MessageChain([nodes]))
-            else:
+                for file_comp in standalone_file_components:
+                    await event.send(MessageChain([file_comp]))
+            elif media_components:
                 await event.send(MessageChain([media_components[0]]))
+            else:
+                await event.send(MessageChain([standalone_file_components[0]]))
 
             timing["send"] = time.perf_counter() - send_start
             total_elapsed = time.perf_counter() - process_start
@@ -673,7 +790,7 @@ class TwitterMixin:
                 "𝕏 处理完成%s: tweet=%s, 媒体=%d, 失败=%d | 耗时: 解析=%.2fs, 下载=%.2fs%s, 发送=%.2fs, 总计=%.2fs",
                 source_tag,
                 result.tweet_id or "未知",
-                len(media_components),
+                len(media_components) + len(standalone_file_components),
                 failed_media,
                 timing.get("parse", 0),
                 timing.get("download", 0),

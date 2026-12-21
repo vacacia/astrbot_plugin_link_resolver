@@ -134,6 +134,7 @@ ffmpeg -version
 |--------|------|--------|
 | `twitter_settings.max_media` | 单条推文最多发送媒体数 | 99 |
 | `twitter_settings.merge_send` | 单视频推文使用合并转发 | ❌ 关闭 |
+| `twitter_settings.gif_over_limit_action` | X 动图超 1MB 处理方式: `改发高清 GIF 文件` (上限 10MB) 或 `回退原 MP4 视频` | `改发高清 GIF 文件` |
 
 ### 通用站点设置(yt-dlp 兜底)
 

@@ -23,10 +23,11 @@ for candidate in Path(__file__).resolve().parents:
             sys.path.insert(0, root_path)
         break
 
-from astrbot.api.message_components import Image, Plain, Video
+from astrbot.api.message_components import File, Image, Plain, Video
 from data.plugins.astrbot_plugin_link_resolver.core.generic import GenericExtractor
 from data.plugins.astrbot_plugin_link_resolver.core.twitter import TwitterResult
 from data.plugins.astrbot_plugin_link_resolver.core.twitter.handler import (
+    TWITTER_GIF_FILE_MAX_BYTES,
     TWITTER_GIF_MAX_BYTES,
     TWITTER_GIF_PRESETS,
     TWITTER_TEXT_CHUNK_SIZE,
@@ -664,7 +665,8 @@ class TestTwitterHandler(unittest.IsolatedAsyncioTestCase):
             video_path = Path(tmpdir) / "clip.mp4"
             video_path.write_bytes(b"mp4")
             plugin = SimpleNamespace(
-                _probe_twitter_video_meta=AsyncMock(return_value=(12.0, 24.0))
+                twitter_gif_file_fallback=False,
+                _probe_twitter_video_meta=AsyncMock(return_value=(12.0, 24.0)),
             )
             calls = []
 
@@ -758,7 +760,214 @@ class TestTwitterHandler(unittest.IsolatedAsyncioTestCase):
         payload = comp.toDict()
         self.assertEqual(payload["type"], "image")
         self.assertEqual(payload["data"]["sub_type"], 1)
+        self.assertEqual(payload["data"]["summary"], "[动画表情]")
         self.assertTrue(payload["data"]["file"].startswith("base64://"))
+
+    async def test_convert_twitter_gif_keeps_best_hq_candidate_when_file_fallback_enabled(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = Path(tmpdir) / "clip.mp4"
+            video_path.write_bytes(b"mp4")
+            plugin = SimpleNamespace(
+                twitter_gif_file_fallback=True,
+                _probe_twitter_video_meta=AsyncMock(return_value=(8.0, 24.0)),
+            )
+            # 4 档全超 1MB, 第 1 档 4MB 命中 <=10MB, 后续档位 2.5MB/1.8MB/1.2MB
+            tier_sizes = [4 * 1024 * 1024, 2500 * 1024, 1800 * 1024, 1200 * 1024]
+            calls = []
+
+            async def fake_exec(*cmd, **kwargs):
+                calls.append(cmd)
+                out_path = Path(cmd[-1])
+                out_path.write_bytes(b"g" * tier_sizes[len(calls) - 1])
+                return SimpleNamespace(
+                    returncode=0,
+                    communicate=AsyncMock(return_value=(b"", b"")),
+                    kill=lambda: None,
+                    wait=AsyncMock(),
+                )
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+                patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+            ):
+                gif_path = await TwitterMixin._convert_twitter_gif(plugin, video_path)
+
+            self.assertIsNotNone(gif_path)
+            self.assertEqual(len(calls), len(TWITTER_GIF_PRESETS))
+            self.assertEqual(gif_path.stat().st_size, tier_sizes[0])
+            self.assertFalse(video_path.with_suffix(".gif").exists())
+
+    async def test_convert_twitter_gif_cleans_hq_candidate_when_later_tier_fits_1mb(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = Path(tmpdir) / "clip.mp4"
+            video_path.write_bytes(b"mp4")
+            plugin = SimpleNamespace(
+                twitter_gif_file_fallback=True,
+                _probe_twitter_video_meta=AsyncMock(return_value=(4.0, 15.0)),
+            )
+            # 第 1 档 3MB 暂存为高清候选, 第 2 档 700KB 压进 1MB 动画表情
+            tier_sizes = [3 * 1024 * 1024, 700 * 1024]
+            calls = []
+
+            async def fake_exec(*cmd, **kwargs):
+                calls.append(cmd)
+                out_path = Path(cmd[-1])
+                out_path.write_bytes(b"g" * tier_sizes[len(calls) - 1])
+                return SimpleNamespace(
+                    returncode=0,
+                    communicate=AsyncMock(return_value=(b"", b"")),
+                    kill=lambda: None,
+                    wait=AsyncMock(),
+                )
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+                patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+            ):
+                gif_path = await TwitterMixin._convert_twitter_gif(plugin, video_path)
+
+            self.assertIsNotNone(gif_path)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(gif_path.stat().st_size, tier_sizes[1])
+            self.assertFalse(video_path.with_name("clip_hq.gif").exists())
+
+    async def test_convert_twitter_gif_returns_none_when_all_tiers_exceed_10mb_file_limit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = Path(tmpdir) / "huge.mp4"
+            video_path.write_bytes(b"mp4")
+            plugin = SimpleNamespace(
+                twitter_gif_file_fallback=True,
+                _probe_twitter_video_meta=AsyncMock(return_value=(14.0, 30.0)),
+            )
+
+            async def fake_exec(*cmd, **kwargs):
+                out_path = Path(cmd[-1])
+                out_path.write_bytes(b"g" * (TWITTER_GIF_FILE_MAX_BYTES + 1024))
+                return SimpleNamespace(
+                    returncode=0,
+                    communicate=AsyncMock(return_value=(b"", b"")),
+                    kill=lambda: None,
+                    wait=AsyncMock(),
+                )
+
+            with (
+                patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+                patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+            ):
+                gif_path = await TwitterMixin._convert_twitter_gif(plugin, video_path)
+
+            self.assertIsNone(gif_path)
+            self.assertFalse(video_path.with_name("huge_hq.gif").exists())
+            self.assertFalse(video_path.with_suffix(".gif").exists())
+
+    async def test_process_twitter_single_gif_over_1mb_sends_onebot_file_when_enabled(self):
+        event = DummyEvent()
+        event.bot = SimpleNamespace(call_action=AsyncMock())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = Path(tmpdir) / "big.mp4"
+            gif_path = Path(tmpdir) / "big_hq.gif"
+            video_path.write_bytes(b"mp4")
+            gif_path.write_bytes(b"GIF89a" + b"0" * (TWITTER_GIF_MAX_BYTES + 100))
+
+            plugin = SimpleNamespace(
+                twitter_enabled=True,
+                twitter_merge_send=False,
+                twitter_max_media=99,
+                twitter_gif_file_fallback=True,
+                retry_count=0,
+                max_video_size_mb=200,
+                twitter_extractor=SimpleNamespace(
+                    parse=AsyncMock(
+                        return_value=TwitterResult(
+                            text="超大高清GIF",
+                            author="MDM(@mdm420xx)",
+                            created_at="2026-12-21",
+                            image_urls=[],
+                            video_urls=[],
+                            gif_urls=["https://video.twimg.com/tweet_video/big.mp4"],
+                            source_url="https://x.com/mdm420xx/status/2128783970213265887",
+                            tweet_id="2128783970213265887",
+                        )
+                    )
+                ),
+                _refresh_config=lambda: None,
+                _send_reaction_emoji=AsyncMock(),
+                _download_twitter_video=AsyncMock(return_value=video_path),
+                _download_twitter_image=AsyncMock(),
+                _convert_twitter_gif=AsyncMock(return_value=gif_path),
+                _prepare_component_for_merge_send=AsyncMock(),
+                _get_merge_sender_uin=lambda event: "10001",
+                cleanup_files=AsyncMock(),
+            )
+            plugin._build_twitter_info = TwitterMixin._build_twitter_info.__get__(
+                plugin, TwitterMixin
+            )
+
+            await TwitterMixin._process_twitter(
+                plugin, event, "https://x.com/mdm420xx/status/2128783970213265887"
+            )
+
+        self.assertEqual(len(event.sent), 1)
+        payload = event.sent[0].chain[0].toDict()
+        self.assertEqual(payload["type"], "file")
+        self.assertEqual(payload["data"]["name"], "x_2128783970213265887.gif")
+        self.assertTrue(payload["data"]["file"].startswith("base64://"))
+        plugin.cleanup_files.assert_awaited_once_with([video_path, gif_path], [])
+
+    async def test_process_twitter_merged_sends_forward_then_standalone_gif_file(self):
+        event = DummyEvent()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = Path(tmpdir) / "big.mp4"
+            gif_path = Path(tmpdir) / "big_hq.gif"
+            video_path.write_bytes(b"mp4")
+            gif_path.write_bytes(b"GIF89a" + b"0" * (TWITTER_GIF_MAX_BYTES + 100))
+
+            plugin = SimpleNamespace(
+                twitter_enabled=True,
+                twitter_merge_send=True,
+                twitter_max_media=99,
+                twitter_gif_file_fallback=True,
+                retry_count=0,
+                max_video_size_mb=200,
+                twitter_extractor=SimpleNamespace(
+                    parse=AsyncMock(
+                        return_value=TwitterResult(
+                            text="合并转发正文",
+                            author="MDM(@mdm420xx)",
+                            created_at="2026-12-21",
+                            image_urls=[],
+                            video_urls=[],
+                            gif_urls=["https://video.twimg.com/tweet_video/big.mp4"],
+                            source_url="https://x.com/mdm420xx/status/2128783970213265887",
+                            tweet_id="2128783970213265887",
+                        )
+                    )
+                ),
+                _refresh_config=lambda: None,
+                _send_reaction_emoji=AsyncMock(),
+                _download_twitter_video=AsyncMock(return_value=video_path),
+                _download_twitter_image=AsyncMock(),
+                _convert_twitter_gif=AsyncMock(return_value=gif_path),
+                _prepare_component_for_merge_send=AsyncMock(
+                    side_effect=lambda component: component
+                ),
+                _get_merge_sender_uin=lambda event: "10001",
+                cleanup_files=AsyncMock(),
+            )
+            plugin._build_twitter_info = TwitterMixin._build_twitter_info.__get__(
+                plugin, TwitterMixin
+            )
+
+            await TwitterMixin._process_twitter(
+                plugin, event, "https://x.com/mdm420xx/status/2128783970213265887"
+            )
+
+        self.assertEqual(len(event.sent), 2)
+        nodes = event.sent[0].chain[0].nodes
+        self.assertEqual(len(nodes), 2)
+        self.assertIsInstance(event.sent[1].chain[0], File)
+        self.assertEqual(event.sent[1].chain[0].name, "x_2128783970213265887.gif")
+        plugin.cleanup_files.assert_awaited_once_with([video_path, gif_path], [])
 
 
 if __name__ == "__main__":

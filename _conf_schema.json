@@ -171,6 +171,16 @@
                 "type": "bool",
                 "hint": "仅对单视频推文生效。开启时发送摘要+视频的合并转发；关闭时只发送单独视频。图文、多视频、混合媒体推文始终合并转发。",
                 "default": false
+            },
+            "gif_over_limit_action": {
+                "description": "X 动图超 1MB 处理方式",
+                "type": "string",
+                "options": [
+                    "改发高清 GIF 文件",
+                    "回退原 MP4 视频"
+                ],
+                "default": "改发高清 GIF 文件",
+                "hint": "X 动图超过 QQ 移动端 1MB 动画表情限制时的处理方式。默认改发高清 .gif 文件（上限 10MB，仍超限则回退原 MP4），也可以选择直接回退发送原 MP4 视频。"
             }
         }
     },
