@@ -71,11 +71,12 @@ def split_twitter_text(text: str, limit: int = TWITTER_TEXT_CHUNK_SIZE) -> list[
 
 # region OneBot 动画表情组件
 class _OneBotGifImage(BaseMessageComponent):
-    """透传 OneBot image 的 sub_type=1(动画表情), 避免 AstrBot 默认 Image 丢弃 sub_type."""
+    """透传 OneBot image 的 sub_type=1(动画表情) 与 summary, 避免默认 Image 丢弃扩展字段."""
 
     type: ComponentType = ComponentType.Image
     file: str
     sub_type: int = 1
+    summary: str = "[动画表情]"
 
 
 def _is_onebot_event(event: AstrMessageEvent) -> bool:
@@ -103,7 +104,9 @@ async def _build_twitter_gif_component(
             "🎞️ X GIF 使用 OneBot 动画表情组件发送: sub_type=1, size=%.2fMB",
             len(raw_bytes) / (1024 * 1024),
         )
-        return _OneBotGifImage(file=f"base64://{b64}", sub_type=1)
+        return _OneBotGifImage(
+            file=f"base64://{b64}", sub_type=1, summary="[动画表情]"
+        )
     return Image.fromFileSystem(str(gif_path.resolve()))
 
 
@@ -111,7 +114,7 @@ async def _build_twitter_gif_component(
 
 
 # region X GIF 转码配置与辅助
-TWITTER_GIF_MAX_BYTES = 1_000_000  # 1,000,000 字节(约 976.6KB), 稳低于 QQ 1MB 动图硬红线
+TWITTER_GIF_MAX_BYTES = 8_000_000  # 默认 8MB (配合 NapCat GIF original=false 修复插件, 手机端点开即可完整播放并收藏)
 TWITTER_GIF_MAX_DURATION_SEC = 15.0  # 超过 15 秒的伪 GIF 直接回退原 MP4
 TWITTER_GIF_FFMPEG_TIMEOUT_SEC = 30.0  # 单档 ffmpeg 转码超时保护
 TWITTER_GIF_PROBE_TIMEOUT_SEC = 10.0  # ffprobe 探针超时保护
@@ -127,14 +130,22 @@ class _GifPreset:
     bayer_scale: int = 3
 
 
-# 面向 QQ 1MB 动图红线的质量优先四档阶梯:
-# 1. 原画优先   (<=480px, <=15fps, 256色, bayer3) -> 适合 1~2s 短表情包
-# 2. 轻度压缩   (<=360px, <=12fps, 128色, bayer4) -> 适合 2~4s 中等动图
-# 3. 表情包实用 (<=280px, <=10fps,  96色, bayer5) -> 适合 3~6s 常见动图
-# 4. 画质底线   (<=240px,  <=8fps,  64色, 无抖动) -> 手机表情包最低可用线; 仍超 1MB 则回退原 MP4
+# 面向高清动图的质量优先四档阶梯:
+# 1. 高清原画   (<=640px, <=20fps, 256色, bayer3) -> 短动图高刷高清直出
+# 2. 清晰主力   (<=480px, <=15fps, 256色, bayer3) -> 绝大多数 X 动图主力档
+# 3. 均衡压缩   (<=360px, <=12fps, 128色, bayer4) -> 较长/高复杂度动图
+# 4. 紧凑底线   (<=280px, <=10fps,  96色, bayer5) -> 保证观感底线; 仍超限则回退原 MP4
 TWITTER_GIF_PRESETS: tuple[_GifPreset, ...] = (
     _GifPreset(
-        name="tier1_480p_15fps_256c",
+        name="tier1_640p_20fps_256c",
+        max_width=640,
+        max_fps=20,
+        max_colors=256,
+        dither="bayer",
+        bayer_scale=3,
+    ),
+    _GifPreset(
+        name="tier2_480p_15fps_256c",
         max_width=480,
         max_fps=15,
         max_colors=256,
@@ -142,7 +153,7 @@ TWITTER_GIF_PRESETS: tuple[_GifPreset, ...] = (
         bayer_scale=3,
     ),
     _GifPreset(
-        name="tier2_360p_12fps_128c",
+        name="tier3_360p_12fps_128c",
         max_width=360,
         max_fps=12,
         max_colors=128,
@@ -150,19 +161,12 @@ TWITTER_GIF_PRESETS: tuple[_GifPreset, ...] = (
         bayer_scale=4,
     ),
     _GifPreset(
-        name="tier3_280p_10fps_96c",
+        name="tier4_280p_10fps_96c",
         max_width=280,
         max_fps=10,
         max_colors=96,
         dither="bayer",
         bayer_scale=5,
-    ),
-    _GifPreset(
-        name="tier4_240p_8fps_64c",
-        max_width=240,
-        max_fps=8,
-        max_colors=64,
-        dither="none",
     ),
 )
 
@@ -332,7 +336,11 @@ class TwitterMixin:
         return duration, src_fps
 
     async def _convert_twitter_gif(self, video_path: Path) -> Path | None:
-        """按质量优先四档阶梯将 X GIF (MP4) 转码为 <= 1MB 的真 GIF; 失败或超限返回 None 回退原视频."""
+        """按质量优先四档阶梯将 X GIF (MP4) 转码为真 GIF; 失败或超限返回 None 回退原视频."""
+        max_bytes = getattr(self, "twitter_gif_max_bytes", TWITTER_GIF_MAX_BYTES)
+        if max_bytes <= 0:
+            logger.debug("⏭️ X GIF 体积上限为 0, 直接回退原 MP4 发送")
+            return None
         if not shutil.which("ffmpeg"):
             logger.debug("⏭️ 未检测到 ffmpeg, X GIF 回退原 MP4 发送")
             return None
@@ -346,7 +354,7 @@ class TwitterMixin:
             src_size / 1024,
             f"{duration:.2f}s" if duration is not None else "未知",
             f"{src_fps:.2f}" if src_fps is not None else "未知",
-            TWITTER_GIF_MAX_BYTES / 1024,
+            max_bytes / 1024,
         )
         if duration is not None and duration > TWITTER_GIF_MAX_DURATION_SEC:
             logger.debug(
@@ -430,10 +438,10 @@ class TwitterMixin:
                 "🎞️ X GIF 档位完成: preset=%s, size=%.1fKB/%.1fKB, 耗时=%.2fs",
                 preset.name,
                 gif_size / 1024,
-                TWITTER_GIF_MAX_BYTES / 1024,
+                max_bytes / 1024,
                 tier_elapsed,
             )
-            if gif_size <= TWITTER_GIF_MAX_BYTES:
+            if gif_size <= max_bytes:
                 return gif_path
 
             # 超出上限, 删除当前产物继续尝试下一档
@@ -442,7 +450,7 @@ class TwitterMixin:
         logger.info(
             "⏭️ X GIF 全部 %d 档均超过 %.1fKB 上限, 回退原 MP4 发送",
             len(TWITTER_GIF_PRESETS),
-            TWITTER_GIF_MAX_BYTES / 1024,
+            max_bytes / 1024,
         )
         return None
 

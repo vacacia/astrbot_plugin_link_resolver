@@ -260,6 +260,14 @@ class LinkResolverPlugin(
         self.twitter_merge_send = bool(
             self._get_config_value("twitter_settings.merge_send", False)
         )
+        try:
+            twitter_gif_max_mb = max(
+                0.0,
+                float(self._get_config_value("twitter_settings.gif_max_size_mb", 8)),
+            )
+        except (TypeError, ValueError):
+            twitter_gif_max_mb = 8.0
+        self.twitter_gif_max_bytes = int(twitter_gif_max_mb * 1_000_000)
 
         # 通用站点(yt-dlp 兜底)配置
         generic_height_options = {

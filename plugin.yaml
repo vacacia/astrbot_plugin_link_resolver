@@ -39,6 +39,7 @@ plugin:
     twitter_settings:
       max_media: 99
       merge_send: false
+      gif_max_size_mb: 8
     youtube_settings:
       max_height: "1080P"
       max_duration_seconds: 300
@@ -205,6 +206,10 @@ plugin:
           merge_send:
             type: boolean
             title: "合并发送"
+          gif_max_size_mb:
+            type: number
+            title: "动图 GIF 体积上限(MB)"
+            description: "X 动图转 GIF 的体积上限(MB), 超过后按高清档位降档, 仍超限回退原 MP4; 设为 0 表示直接发原 MP4"
       youtube_settings:
         type: object
         title: "YouTube 设置"
