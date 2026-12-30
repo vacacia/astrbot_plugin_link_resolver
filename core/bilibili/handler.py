@@ -711,10 +711,20 @@ class BilibiliMixin:
             temp_audio_part = temp_audio.with_suffix(temp_audio.suffix + ".part")
             try:
                 await self._download_stream(
-                    video_url, temp_video, cookies, max_bytes, headers=_BILI_HEADERS
+                    video_url,
+                    temp_video,
+                    cookies,
+                    max_bytes,
+                    headers=_BILI_HEADERS,
+                    use_range_chunks=True,
                 )
                 await self._download_stream(
-                    audio_url, temp_audio, cookies, max_bytes, headers=_BILI_HEADERS
+                    audio_url,
+                    temp_audio,
+                    cookies,
+                    max_bytes,
+                    headers=_BILI_HEADERS,
+                    use_range_chunks=True,
                 )
                 await self._merge_av(temp_video, temp_audio, output_path)
             except asyncio.CancelledError:
@@ -745,7 +755,12 @@ class BilibiliMixin:
                 raise
         else:
             await self._download_stream(
-                video_url, output_path, cookies, max_bytes, headers=_BILI_HEADERS
+                video_url,
+                output_path,
+                cookies,
+                max_bytes,
+                headers=_BILI_HEADERS,
+                use_range_chunks=True,
             )
 
         return output_path, actual_quality.name

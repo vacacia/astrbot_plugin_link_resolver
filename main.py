@@ -974,9 +974,131 @@ class LinkResolverPlugin(
         max_bytes: int | None,
         headers: dict[str, str] | None = None,
         retries: int = 3,
+        use_range_chunks: bool = False,
+        range_chunk_size: int = 4 * 1024 * 1024,
     ) -> int:
         temp_path = output_path.with_suffix(output_path.suffix + ".part")
         last_error: Exception | None = None
+        if use_range_chunks:
+            # B站 CDN 对裸全量 GET 会中途掐断(567/403), 对有界 Range 则正常放行,
+            # 因此按固定大小的有界 Range 分块拉取, 直到 Content-Range 总长拉满。
+            hdrs_base = dict(headers or {})
+            cks = cookies or {}
+            offset = 0
+            total_size: int | None = None
+            chunk_failures = 0
+            try:
+                while True:
+                    end = offset + range_chunk_size - 1
+                    if total_size is not None:
+                        end = min(end, total_size - 1)
+                    chunk_hdrs = {**hdrs_base, "Range": f"bytes={offset}-{end}"}
+                    try:
+                        chunk_written = 0
+                        async with httpx.AsyncClient(
+                            timeout=None, headers=chunk_hdrs, cookies=cks
+                        ) as client:
+                            async with client.stream(
+                                "GET", url, follow_redirects=True
+                            ) as response:
+                                if response.status_code == 416:
+                                    break  # 已到 EOF
+                                if response.status_code == 200 and offset > 0:
+                                    raise RuntimeError(
+                                        "服务器忽略 Range 头, 无法分块下载"
+                                    )
+                                response.raise_for_status()
+                                if response.status_code == 200:
+                                    # 不支持 Range 的服务器: 只允许从 0 整包拉取
+                                    with open(temp_path, "wb") as file:
+                                        async for chunk in response.aiter_bytes(
+                                            1024 * 1024
+                                        ):
+                                            if not chunk:
+                                                continue
+                                            chunk_written += len(chunk)
+                                            if max_bytes and chunk_written > max_bytes:
+                                                raise SizeLimitExceeded("超过大小限制")
+                                            await asyncio.to_thread(file.write, chunk)
+                                    offset += chunk_written
+                                    break
+                                content_range = response.headers.get(
+                                    "Content-Range", ""
+                                )
+                                m_total = re.search(r"/(\d+)\s*$", content_range)
+                                if m_total:
+                                    total_size = int(m_total.group(1))
+                                    if (
+                                        max_bytes
+                                        and total_size > max_bytes
+                                        and offset == 0
+                                    ):
+                                        raise SizeLimitExceeded("超过大小限制")
+                                mode = "ab" if offset else "wb"
+                                with open(temp_path, mode) as file:
+                                    async for chunk in response.aiter_bytes(
+                                        1024 * 1024
+                                    ):
+                                        if not chunk:
+                                            continue
+                                        chunk_written += len(chunk)
+                                        if (
+                                            max_bytes
+                                            and offset + chunk_written > max_bytes
+                                        ):
+                                            raise SizeLimitExceeded("超过大小限制")
+                                        await asyncio.to_thread(file.write, chunk)
+                        offset += chunk_written
+                        if chunk_written == 0:
+                            break  # 防御: 空块, 避免死循环
+                        if total_size is not None and offset >= total_size:
+                            break
+                        if total_size is None and chunk_written < range_chunk_size:
+                            break  # 块长小于请求区间且无总长信息, 视为 EOF
+                        chunk_failures = 0
+                    except asyncio.CancelledError:
+                        raise
+                    except SizeLimitExceeded:
+                        raise
+                    except Exception as exc:
+                        last_error = exc
+                        if (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and 400 <= exc.response.status_code < 500
+                            and exc.response.status_code not in (408, 429)
+                        ):
+                            logger.debug(
+                                "⏭️ 下载返回 %s, 不重试同一地址: %s",
+                                exc.response.status_code,
+                                url[:120],
+                            )
+                            raise
+                        chunk_failures += 1
+                        if chunk_failures >= retries:
+                            raise last_error
+                        wait_time = 2**chunk_failures
+                        logger.warning(
+                            "⚠️ 分块下载失败, %d秒后重试 (%d/%d): %s",
+                            wait_time,
+                            chunk_failures,
+                            retries,
+                            str(exc),
+                        )
+                        await asyncio.sleep(wait_time)
+                await asyncio.to_thread(temp_path.replace, output_path)
+                return offset
+            except asyncio.CancelledError:
+                if temp_path.exists():
+                    await asyncio.to_thread(temp_path.unlink, missing_ok=True)
+                raise
+            except SizeLimitExceeded:
+                if temp_path.exists():
+                    await asyncio.to_thread(temp_path.unlink, missing_ok=True)
+                raise
+            except Exception:
+                if temp_path.exists():
+                    await asyncio.to_thread(temp_path.unlink, missing_ok=True)
+                raise
         for attempt in range(retries):
             try:
                 hdrs = headers or {}
